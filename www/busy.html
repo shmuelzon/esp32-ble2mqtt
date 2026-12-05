@@ -1,19 +1,20 @@
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Please wait...</title>
-    <link rel="stylesheet" href="css/mini-default.min.css">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta http-equiv="Refresh" content="3; URL=/"/>
+    <meta http-equiv="Refresh" content="5; URL=/">
+    <title>Restarting...</title>
+    <link rel="stylesheet" href="css/style.css">
+    <style>
+        body { align-items: center; justify-content: center; gap: 14px; }
+        .spinner { width: 34px; height: 34px; border-radius: 50%; border: 3px solid var(--border);
+                   border-top-color: var(--accent); animation: spin .9s linear infinite; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
 </head>
 <body>
-<div class="row">
-    <div class="card">
-        <p>
-            Restarting. Please wait...
-        </p>
-        <div class="spinner" id="ota-spinner"></div>
-    </div>
-</div>
+<div class="spinner"></div>
+<div class="muted">Restarting, please wait...</div>
 </body>
 </html>

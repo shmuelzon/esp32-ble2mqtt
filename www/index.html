@@ -1,83 +1,109 @@
-<html>
+<!DOCTYPE html>
+<html lang="en">
 <head>
-    <title>BLE2MQTT</title>
-    <link rel="stylesheet" href="css/mini-default.min.css">
-    <link rel="stylesheet" href="css/progress.css">
-    <script src="js/ble2mqtt.js"></script>
+    <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>BLE2MQTT</title>
+    <link rel="stylesheet" href="css/style.css">
+    <script src="js/ble2mqtt.js"></script>
 </head>
 <body>
-<div style="padding: 10px">BLE2MQTT <span id="software-version"></span> <span id="latest-release-id"></span>
-    <fieldset>
-        <legend>Management</legend>
-        <button class="small secondary" id="restart" onclick="restart()">Restart</button>
-        <input type="file" id="firmware-file" accept=".bin" style="display:none" onchange="otaStartUpload('firmware')">
-        <label for="firmware-file" class="button small primary">Upload
-            firmware</label>
-        <input type="file" id="configuration-file" accept=".bin" style="display:none"
-               onchange="otaStartUpload('configuration')">
-        <label for="configuration-file" class="button small primary">Upload
-            configuration</label>
-        <label for="modal-edit" class="button primary" onclick="downloadConfig()"><span
-                class="icon-edit inverse" title="edit config file"></span></label>
-        <input type="checkbox" id="modal-edit" class="modal">
-        <div>
-            <div class="card" style="max-width: 580px; max-height: 400px">
-                <label for="modal-edit" class="modal-close"></label>
-                <h3 class="section">Edit config file</h3>
-                <p class="section">
-                    <textarea id="config-file" rows="10" cols="70"></textarea>
-                </p>
-                <button class="tertiary" id="save" onclick="uploadConfigFile()">Save</button>
-            </div>
-        </div>
+<div id="progress" class="progress" hidden></div>
 
-        <label for="modal-filemanager" class="button primary" onclick="loadFileManager('/')"><span
-                class="icon-credit inverse" title="file manager"></span></label>
+<header class="topbar">
+    <div class="brand">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M7 7l10 10-5 5V2l5 5L7 17"/></svg>
+        <span id="hostname">BLE2MQTT</span>
+        <span class="pill" id="software-version"></span>
+        <span class="muted" id="latest-release-id"></span>
+    </div>
+    <div class="chips">
+        <span class="chip" id="chip-uptime" title="Uptime"></span>
+        <span class="chip" id="chip-mqtt" title="MQTT broker connection"></span>
+        <span class="chip" id="chip-rssi" title="WiFi signal (as measured by the device)"></span>
+        <span class="chip" id="chip-memory" title="Free heap (minimum since boot)"></span>
+    </div>
+    <nav class="actions">
+        <input type="file" id="firmware-file" accept=".bin" hidden onchange="otaStartUpload('firmware')">
+        <input type="file" id="configuration-file" accept=".bin" hidden onchange="otaStartUpload('configuration')">
+        <button class="icon-button" title="Upload firmware" onclick="$('firmware-file').click()">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg><span>Firmware</span></button>
+        <button class="icon-button" title="Upload configuration image" onclick="$('configuration-file').click()">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg><span>Config</span></button>
+        <button class="icon-button" title="Edit config.json" onclick="openConfigEditor()">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg><span>Edit</span></button>
+        <button class="icon-button" title="File manager" onclick="openFileManager('/')">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg><span>Files</span></button>
+        <button class="icon-button danger" title="Restart the device" onclick="restart(true)">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg><span>Restart</span></button>
+    </nav>
+</header>
 
-        <input type="checkbox" id="modal-filemanager" class="modal">
-        <div>
-            <div class="card" style="max-width: 580px; max-height: 600px">
-                <label for="modal-filemanager" class="modal-close"></label>
-                <h3 class="section">File manager</h3>
-                <div class="section"><label for="file-manager-file" class="button small primary"
-                                            title="Start upload to current dir">Upload</label>
-                    <input type="file" id="file-manager-file" style="display:none" onchange="uploadFile()"></div>
-                <div class="section">
-                    <table>
-                        <thead>
-                        <tr>
-                            <th>Name</th>
-                            <th>Size</th>
-                            <th></th>
-                        </tr>
-                        </thead>
-                        <tbody id="file-manager-list">
-                        </tbody>
-                    </table>
-                </div>
-            </div>
+<main class="layout">
+    <section class="panel">
+        <div class="toolbar">
+            <h2>BLE devices</h2>
+            <span class="counts muted" id="device-counts"></span>
+            <input type="search" id="device-filter" placeholder="Filter by name or MAC" oninput="renderDevices()">
+            <select id="device-kind" onchange="renderDevices()" title="Which devices to show">
+                <option value="all">All devices</option>
+                <option value="connected">Connected</option>
+                <option value="whitelisted">Whitelisted</option>
+                <option value="broadcasters">Broadcasters</option>
+                <option value="named">Named</option>
+            </select>
+            <label class="auto-label" title="Refresh every 10 seconds">
+                <span class="switch"><input type="checkbox" id="auto-refresh" checked onchange="autoRefresh()"><span></span></span>
+                Auto
+            </label>
+            <button class="button" onclick="refresh()" title="Refresh now">
+                <svg class="icon" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg>Refresh</button>
+            <button class="button danger" onclick="bleClearBonding()" title="Forget all paired (bonded) devices">Clear bonding</button>
         </div>
-        <div id="progress" class="progress-line" style="display: none"></div>
-    </fieldset>
-    <fieldset>
-        <legend>BLE devices</legend>
-        <button class="tertiary" id="update" onclick="bleListUpdate()"><span
-                class="icon-search inverse" title="update ble list"></span></button>
-        <button class="small secondary" id="clear-bonding" onclick="bleClearBonding()">Clear bonding database</button>
-        <table>
+        <table class="devices">
             <thead>
             <tr>
+                <th></th>
                 <th>Name</th>
-                <th>MAC</th>
+                <th class="hide-narrow">MAC</th>
+                <th class="hide-narrow">Info</th>
+                <th class="num">RSSI</th>
+                <th class="num hide-narrow">Seen</th>
             </tr>
             </thead>
             <tbody id="ble-list">
+            <tr><td colspan="6" class="empty">Loading...</td></tr>
             </tbody>
         </table>
-    </fieldset>
+    </section>
+</main>
 
-    <span id="message" class="toast" style="display: none">This is a toast message!</span>
-</div>
+<dialog id="dlg-config">
+    <form method="dialog" class="dialog">
+        <h2>config.json</h2>
+        <textarea id="config-file" spellcheck="false"></textarea>
+        <div class="dialog-actions">
+            <button class="button" value="cancel">Cancel</button>
+            <button class="button primary" type="button" onclick="uploadConfigFile()">Save &amp; restart</button>
+        </div>
+    </form>
+</dialog>
+
+<dialog id="dlg-files">
+    <form method="dialog" class="dialog">
+        <h2>Files <span class="muted" id="file-manager-path">/</span></h2>
+        <table class="files">
+            <thead><tr><th>Name</th><th>Size</th><th></th></tr></thead>
+            <tbody id="file-manager-list"></tbody>
+        </table>
+        <div class="dialog-actions">
+            <input type="file" id="file-manager-file" hidden onchange="uploadFile()">
+            <button class="button" type="button" onclick="$('file-manager-file').click()">Upload here</button>
+            <button class="button primary" value="close">Close</button>
+        </div>
+    </form>
+</dialog>
+
+<div id="message" class="toast" hidden></div>
 </body>
 </html>

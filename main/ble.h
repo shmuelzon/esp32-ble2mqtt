@@ -21,7 +21,16 @@ typedef struct {
     char name[32];
     mac_addr_t mac;
     bool connected;
+    int8_t rssi;
+    const char *broadcaster;
+    uint32_t last_seen; /* Uptime, in seconds */
+    uint16_t characteristics; /* Number discovered (connected devices) */
 } ble_dev_t;
+
+/* Characteristic information, for the web UI */
+typedef void (*ble_on_characteristic_info_cb_t)(void *ctx,
+    ble_uuid_t service_uuid, ble_uuid_t characteristic_uuid, uint8_t index,
+    uint8_t properties, const char *value, uint32_t value_time);
 
 /* Event callback types */
 typedef void (*ble_on_broadcaster_discovered_cb_t)(mac_addr_t mac,
@@ -77,6 +86,13 @@ int ble_characteristic_notify_unregister(mac_addr_t mac,
 /* Management */
 ble_dev_t *ble_devices_list_get(size_t *number_of_devices);
 void ble_devices_list_free(ble_dev_t *devices);
+/* Iterate a device's discovered characteristics without triggering a GATT
+ * discovery. Called with the device list locked, keep the callback short */
+int ble_foreach_characteristic_info(mac_addr_t mac,
+    ble_on_characteristic_info_cb_t cb, void *ctx);
+/* Remember the last (formatted) value of a characteristic */
+int ble_characteristic_value_cache(mac_addr_t mac, ble_uuid_t service_uuid,
+    ble_uuid_t characteristic_uuid, uint8_t index, const char *value);
 
 /* Name of the task holding the devices lock, or NULL. For the task watchdog's
  * ISR */

@@ -719,9 +719,24 @@ ble_dev_t *ble_devices_list_get(size_t *number_of_devices)
     devices = malloc(sizeof(*devices) * count);
     for (iter = devices_list, i = 0; iter; iter = iter->next, i++)
     {
-        strncpy(devices[i].name, iter->name ? : "", 32);
+        ble_service_t *service;
+        ble_characteristic_t *characteristic;
+
+        strlcpy(devices[i].name, iter->name ? : "", sizeof(devices[i].name));
         memcpy(devices[i].mac, iter->mac, sizeof(mac_addr_t));
         devices[i].connected = iter->conn_id != 0xffff;
+        devices[i].rssi = iter->rssi;
+        devices[i].broadcaster = iter->broadcaster;
+        devices[i].last_seen = iter->last_seen;
+        devices[i].characteristics = 0;
+        for (service = iter->services; service; service = service->next)
+        {
+            for (characteristic = service->characteristics; characteristic;
+                characteristic = characteristic->next)
+            {
+                devices[i].characteristics++;
+            }
+        }
     }
 
     xSemaphoreGiveRecursive(devices_list_semaphore);
@@ -733,6 +748,63 @@ ble_dev_t *ble_devices_list_get(size_t *number_of_devices)
 void ble_devices_list_free(ble_dev_t *devices)
 {
     free(devices);
+}
+
+int ble_foreach_characteristic_info(mac_addr_t mac,
+    ble_on_characteristic_info_cb_t cb, void *ctx)
+{
+    ble_device_t *dev;
+    ble_service_t *service;
+    ble_characteristic_t *characteristic;
+
+    xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
+
+    if (!(dev = ble_device_find_by_mac(devices_list, mac)))
+    {
+        xSemaphoreGiveRecursive(devices_list_semaphore);
+        return -1;
+    }
+
+    for (service = dev->services; service; service = service->next)
+    {
+        for (characteristic = service->characteristics; characteristic;
+            characteristic = characteristic->next)
+        {
+            cb(ctx, service->uuid, characteristic->uuid, characteristic->index,
+                characteristic->properties, characteristic->value,
+                characteristic->value_time);
+        }
+    }
+
+    xSemaphoreGiveRecursive(devices_list_semaphore);
+    return 0;
+}
+
+int ble_characteristic_value_cache(mac_addr_t mac, ble_uuid_t service_uuid,
+    ble_uuid_t characteristic_uuid, uint8_t index, const char *value)
+{
+    /* Values are only shown in the web UI, don't waste memory on long ones */
+    const size_t max_len = 64;
+    ble_device_t *dev;
+    ble_service_t *service;
+    ble_characteristic_t *characteristic;
+    int ret = -1;
+
+    xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
+
+    if ((dev = ble_device_find_by_mac(devices_list, mac)) &&
+        (service = ble_device_service_find(dev, service_uuid)) &&
+        (characteristic = ble_device_characteristic_find_by_uuid(service,
+        characteristic_uuid, index)))
+    {
+        free(characteristic->value);
+        characteristic->value = strndup(value, max_len);
+        characteristic->value_time = esp_timer_get_time() / 1000000;
+        ret = 0;
+    }
+
+    xSemaphoreGiveRecursive(devices_list_semaphore);
+    return ret;
 }
 
 static char *ble_device_name_get(uint8_t *adv_data)
@@ -822,6 +894,7 @@ static void gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
             /* Update name, if none was available */
             if (!device->name && name)
                 ble_device_update_name(device, name);
+            device->rssi = param->scan_rst.rssi;
             device->last_seen = esp_timer_get_time() / 1000000;
 
             xSemaphoreGiveRecursive(devices_list_semaphore);
@@ -832,7 +905,9 @@ static void gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
         name = ble_device_name_get(param->scan_rst.ble_adv);
         device = ble_device_add(&devices_list, name, param->scan_rst.bda,
             param->scan_rst.ble_addr_type, 0xffff);
+        device->rssi = param->scan_rst.rssi;
         device->last_seen = esp_timer_get_time() / 1000000;
+        device->broadcaster = broadcaster_ops ? broadcaster_ops->name : NULL;
 
         xSemaphoreGiveRecursive(devices_list_semaphore);
 

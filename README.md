@@ -354,6 +354,21 @@ of its contents. In order to force an upgrade regardless of the currently
 installed version, run `idf.py force-upload` or `idf.py force-upload-config`
 respectively.
 
+## Web Interface
+
+Browsing to the device (e.g. `http://BLE2MQTT-XXX.local/`) shows its status
+(version, uptime, MQTT connection, WiFi signal and free memory) and the BLE
+devices it found, connected ones first. Connected devices can be expanded to
+list their services and characteristics, with each characteristic's
+properties, last value and MQTT topic (or whether it's excluded by the
+configuration). The list can be filtered and refreshes automatically.
+It also allows uploading firmware and configuration images, editing
+`config.json`, managing the files on the device, clearing the BLE bonding
+database and restarting the device.
+
+The same information is available as JSON for scripts: `/status`,
+`/ble/devices` and `/ble/device?mac=<MAC address>`.
+
 ## Board Compatibility
 The `sdkconfig.defaults` included in this project covers common configurations.
 
