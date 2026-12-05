@@ -14,6 +14,7 @@ typedef struct {
     uint32_t disconnects;
     uint32_t dhcp_timeouts;
     uint32_t driver_restarts;
+    uint32_t roams;
     uint8_t last_reason;
 } wifi_stats_t;
 
