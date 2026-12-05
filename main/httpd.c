@@ -472,6 +472,12 @@ int httpd_initialize(void)
 
     config.max_uri_handlers = 20;
     config.stack_size = 8192;
+    /* Browsers open several connections in parallel. Each one may hold up to
+     * a TCP window's worth of unacknowledged data, which adds up over a slow
+     * WiFi link, so limit them (the browser queues the rest), and reuse the
+     * oldest rather than refusing new ones */
+    config.max_open_sockets = 3;
+    config.lru_purge_enable = 1;
     ESP_ERROR_CHECK(httpd_start(&server, &config));
 
     /* Register URI handlers */

@@ -17,3 +17,9 @@ CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 # BLE2MQTT task) or an idle task is starved for a minute
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=60
 CONFIG_ESP_TASK_WDT_PANIC=y
+
+# Memory is scarce: each TCP connection can hold up to this much unacknowledged
+# data, and over a weak WiFi link it's held twice (lwIP and the WiFi driver's TX
+# buffers). The default (4 * MSS) let a web UI session take ~28KB of heap. MQTT
+# messages and web responses are small, so this costs no meaningful throughput
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2880
