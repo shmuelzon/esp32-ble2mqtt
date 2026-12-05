@@ -3,6 +3,10 @@
 #include <esp_err.h>
 #include <esp_event.h>
 #include <esp_log.h>
+#include <esp_mac.h>
+#include <esp_random.h>
+#include <esp_system.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 #include <arpa/inet.h>
 #include <inttypes.h>
@@ -10,10 +14,31 @@
 
 static const char *TAG = "WiFi";
 
+/* Reconnection back-off: the first few attempts are immediate, after that we
+ * back off exponentially (with jitter) so a struggling AP isn't hammered by us
+ * and the rest of the (IoT) clients all retrying at the same time */
+#define RECONNECT_IMMEDIATE_ATTEMPTS 3
+#define RECONNECT_MAX_DELAY_MS (30 * 1000)
+#define RECONNECT_JITTER_MS 1000
+/* Network watchdog */
+#define WATCHDOG_INTERVAL_MS (10 * 1000)
+#define WATCHDOG_NO_IP_TIMEOUT_US (60 * 1000000LL) /* Associated, no DHCP */
+#define WATCHDOG_DRIVER_RESTART_US (5 * 60 * 1000000LL)
+#define WATCHDOG_REBOOT_US (30 * 60 * 1000000LL)
+#define MAX_TX_POWER 78
+
 static wifi_on_connected_cb_t on_connected_cb = NULL;
 static wifi_on_disconnected_cb_t on_disconnected_cb = NULL;
 static char *wifi_hostname = NULL;
 static esp_netif_t *wifi_netif = NULL;
+static esp_timer_handle_t reconnect_timer = NULL;
+static esp_timer_handle_t watchdog_timer = NULL;
+static volatile int should_reconnect = 0;
+static volatile int is_associated = 0, has_ip = 0, driver_restarted = 0;
+static volatile int scanning = 0;
+static volatile int64_t associated_since = 0, ip_lost_since = 0;
+static uint32_t consecutive_failures = 0;
+static wifi_stats_t stats;
 
 void wifi_set_on_connected_cb(wifi_on_connected_cb_t cb)
 {
@@ -42,28 +67,195 @@ void wifi_hostname_set(const char *hostname)
     wifi_hostname = strdup(hostname);
 }
 
+int8_t wifi_rssi_get(void)
+{
+    wifi_ap_record_t ap_info;
+
+    if (esp_wifi_sta_get_ap_info(&ap_info) != ESP_OK)
+        return 0;
+
+    return ap_info.rssi;
+}
+
+/* Notify the application we lost connectivity, only if it was told we had it.
+ * Every failed (re)connection attempt generates a disconnection event, we don't
+ * want to tear down everything on top of the network for each one */
+static void ip_lost(void)
+{
+    if (!has_ip)
+        return;
+
+    has_ip = 0;
+    ip_lost_since = esp_timer_get_time();
+    driver_restarted = 0;
+    if (on_disconnected_cb)
+        on_disconnected_cb();
+}
+
+/* Start a connection attempt. Every so often (and on start), scan first and
+ * log what we see, to help tell RF issues from AP issues */
+static void connect_attempt(void)
+{
+    wifi_scan_config_t scan = { .show_hidden = false };
+
+    if (consecutive_failures % 10 == 0 &&
+        esp_wifi_scan_start(&scan, false) == ESP_OK)
+    {
+        scanning = 1;
+        return;
+    }
+
+    esp_wifi_connect();
+}
+
+static void scan_log(void)
+{
+    uint16_t i, num = 0;
+    wifi_ap_record_t *aps;
+
+    esp_wifi_scan_get_ap_num(&num);
+    if (num > 20)
+        num = 20;
+    if (!(aps = calloc(num ? num : 1, sizeof(*aps))))
+    {
+        esp_wifi_clear_ap_list();
+        return;
+    }
+    esp_wifi_scan_get_ap_records(&num, aps);
+    ESP_LOGI(TAG, "Scan found %u APs", num);
+    for (i = 0; i < num; i++)
+    {
+        ESP_LOGI(TAG, "  %-24.24s " MACSTR " ch %2d RSSI %4d auth %d",
+            (char *)aps[i].ssid, MAC2STR(aps[i].bssid), aps[i].primary,
+            aps[i].rssi, aps[i].authmode);
+    }
+    free(aps);
+}
+
+static void schedule_reconnect(void)
+{
+    uint32_t delay_ms = 0, n;
+
+    if (!should_reconnect)
+        return;
+
+    n = consecutive_failures++;
+    if (n >= RECONNECT_IMMEDIATE_ATTEMPTS)
+    {
+        n -= RECONNECT_IMMEDIATE_ATTEMPTS;
+        delay_ms = n >= 5 ? RECONNECT_MAX_DELAY_MS : 1000U << n;
+        if (delay_ms > RECONNECT_MAX_DELAY_MS)
+            delay_ms = RECONNECT_MAX_DELAY_MS;
+        delay_ms += esp_random() % RECONNECT_JITTER_MS;
+    }
+
+    if (!delay_ms)
+    {
+        connect_attempt();
+        return;
+    }
+
+    ESP_LOGI(TAG, "Reconnecting in %" PRIu32 "ms (attempt %" PRIu32 ")",
+        delay_ms, consecutive_failures);
+    esp_timer_stop(reconnect_timer);
+    esp_timer_start_once(reconnect_timer, (uint64_t)delay_ms * 1000);
+}
+
+static void reconnect_timer_cb(void *arg)
+{
+    if (should_reconnect && !is_associated)
+        connect_attempt();
+}
+
+static void watchdog_timer_cb(void *arg)
+{
+    int64_t now = esp_timer_get_time();
+    int64_t down_for = now - ip_lost_since;
+
+    if (!should_reconnect || has_ip)
+        return;
+
+    /* Associated but DHCP never completed (seen with an overloaded network),
+     * force a fresh association rather than waiting forever */
+    if (is_associated && now - associated_since > WATCHDOG_NO_IP_TIMEOUT_US)
+    {
+        ESP_LOGW(TAG, "Associated for %llds without an IP address, "
+            "reassociating", (now - associated_since) / 1000000);
+        stats.dhcp_timeouts++;
+        associated_since = now;
+        esp_wifi_disconnect();
+        return;
+    }
+
+    if (down_for > WATCHDOG_REBOOT_US)
+    {
+        ESP_LOGE(TAG, "Network down for %llds, rebooting", down_for / 1000000);
+        esp_restart();
+    }
+
+    /* Some failure modes are only recovered by restarting the WiFi driver */
+    if (down_for > WATCHDOG_DRIVER_RESTART_US && !driver_restarted)
+    {
+        ESP_LOGW(TAG, "Network down for %llds, restarting WiFi driver",
+            down_for / 1000000);
+        driver_restarted = 1;
+        stats.driver_restarts++;
+        esp_timer_stop(reconnect_timer);
+        esp_wifi_stop();
+        is_associated = 0;
+        scanning = 0;
+        consecutive_failures = 0;
+        /* WIFI_EVENT_STA_START will kick off a new connection */
+        esp_wifi_start();
+        /* This doesn't survive a driver stop/start */
+        esp_wifi_set_max_tx_power(MAX_TX_POWER);
+    }
+}
+
 static void event_handler(void* arg, esp_event_base_t event_base,
     int32_t event_id, void* event_data)
 {
     if (event_base == WIFI_EVENT)
     {
-        switch(event_id) {
+        switch (event_id) {
         case WIFI_EVENT_STA_START:
             if (wifi_hostname)
                 esp_netif_set_hostname(wifi_netif, wifi_hostname);
-            esp_wifi_connect();
+            if (should_reconnect)
+                connect_attempt();
+            break;
+        case WIFI_EVENT_SCAN_DONE:
+            if (!scanning)
+                break;
+            scanning = 0;
+            scan_log();
+            if (should_reconnect && !is_associated)
+                esp_wifi_connect();
             break;
         case WIFI_EVENT_STA_CONNECTED:
-            ESP_LOGI(TAG, "Connected");
-            break;
+            {
+                wifi_event_sta_connected_t *event = event_data;
+
+                ESP_LOGI(TAG, "Associated with " MACSTR " (channel %d)",
+                    MAC2STR(event->bssid), event->channel);
+                is_associated = 1;
+                associated_since = esp_timer_get_time();
+                break;
+            }
         case WIFI_EVENT_STA_DISCONNECTED:
-            ESP_LOGI(TAG, "Disconnected");
-            if (on_disconnected_cb)
-                on_disconnected_cb();
-            /* This is a workaround as ESP32 WiFi libs don't currently
-             * auto-reassociate. */
-            esp_wifi_connect();
-            break;
+            {
+                wifi_event_sta_disconnected_t *event = event_data;
+
+                ESP_LOGI(TAG, "Disconnected from " MACSTR ", reason %d, "
+                    "RSSI %d", MAC2STR(event->bssid), event->reason,
+                    event->rssi);
+                is_associated = 0;
+                stats.disconnects++;
+                stats.last_reason = event->reason;
+                ip_lost();
+                schedule_reconnect();
+                break;
+            }
         default:
             ESP_LOGD(TAG, "Unhandled WiFi event (%" PRId32 ")", event_id);
             break;
@@ -71,19 +263,31 @@ static void event_handler(void* arg, esp_event_base_t event_base,
     }
     else if (event_base == IP_EVENT)
     {
-        switch(event_id) {
+        switch (event_id) {
         case IP_EVENT_STA_GOT_IP:
             {
                 ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
 
-                ESP_LOGD(TAG, "Got IP address: %s",
-                    inet_ntoa(event->ip_info.ip));
+                ESP_LOGI(TAG, "Got IP address: " IPSTR " (RSSI %d)",
+                    IP2STR(&event->ip_info.ip), wifi_rssi_get());
+                consecutive_failures = 0;
+                if (has_ip)
+                {
+                    /* IP changed without losing the previous one, restart
+                     * everything on top of the network */
+                    ip_lost();
+                }
+                has_ip = 1;
                 if (on_connected_cb)
                     on_connected_cb();
                 break;
             }
         case IP_EVENT_STA_LOST_IP:
-            ESP_LOGD(TAG, "Lost IP address");
+            /* E.g. DHCP lease renewal failed while still associated. Also
+             * fired after a short association that never got an address */
+            if (has_ip)
+                ESP_LOGW(TAG, "Lost IP address");
+            ip_lost();
             break;
         default:
             ESP_LOGD(TAG, "Unhandled IP event (%" PRId32 ")", event_id);
@@ -189,8 +393,13 @@ int wifi_connect(const char *ssid, const char *password,
         ESP_ERROR_CHECK(esp_wifi_sta_enterprise_enable());
     }
     ESP_LOGI(TAG, "Connecting to SSID %s", wifi_config.sta.ssid);
+    should_reconnect = 1;
+    ip_lost_since = esp_timer_get_time();
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(78));
+    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(MAX_TX_POWER));
+    /* Note: modem sleep can't be disabled (WIFI_PS_NONE) while BLE is enabled,
+     * the coexistence scheme requires it */
+    esp_timer_start_periodic(watchdog_timer, WATCHDOG_INTERVAL_MS * 1000);
 
     return 0;
 }
@@ -200,8 +409,22 @@ int wifi_reconnect(void)
     return esp_wifi_disconnect();
 }
 
+void wifi_stats_get(wifi_stats_t *out)
+{
+    *out = stats;
+}
+
 int wifi_initialize(void)
 {
+    esp_timer_create_args_t reconnect_args = {
+        .callback = reconnect_timer_cb,
+        .name = "wifi_reconnect",
+    };
+    esp_timer_create_args_t watchdog_args = {
+        .callback = watchdog_timer_cb,
+        .name = "wifi_watchdog",
+    };
+
     ESP_LOGD(TAG, "Initializing WiFi station");
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -212,6 +435,9 @@ int wifi_initialize(void)
 
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL));
+
+    ESP_ERROR_CHECK(esp_timer_create(&reconnect_args, &reconnect_timer));
+    ESP_ERROR_CHECK(esp_timer_create(&watchdog_args, &watchdog_timer));
 
     return 0;
 }
