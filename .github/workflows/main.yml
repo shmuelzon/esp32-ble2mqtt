@@ -18,8 +18,8 @@ jobs:
       matrix:
         esp-variant:
           - esp32
-          - esp32-s3
-          - esp32-c3
+          - esp32s3
+          - esp32c3
     steps:
       - name: Checkout
         uses: actions/checkout@v3
@@ -30,9 +30,16 @@ jobs:
         uses: espressif/esp-idf-ci-action@v1.1.0
         with:
           esp_idf_version: v5.5.6
+          # Exported as IDF_TARGET, which takes precedence over set-target
+          target: ${{ matrix.esp-variant }}
           command: |
             idf.py set-target ${{ matrix.esp-variant }}
             idf.py image
+
+      - name: Check Build Target
+        run: |
+          grep -F '#define CONFIG_IDF_TARGET "${{ matrix.esp-variant }}"' \
+            build/config/sdkconfig.h
 
       - name: Upload Application Image
         uses: actions/upload-artifact@v4
