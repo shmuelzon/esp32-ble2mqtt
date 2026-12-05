@@ -67,7 +67,7 @@ static ibeacon_t *ibeacon_data_get(uint8_t *adv_data, uint8_t adv_data_len,
     uint8_t *ibeacon_len)
 {
     uint8_t len;
-    uint8_t *data = esp_ble_resolve_adv_data(adv_data,
+    uint8_t *data = esp_ble_resolve_adv_data_by_type(adv_data, adv_data_len,
         ESP_BLE_AD_MANUFACTURER_SPECIFIC_TYPE, &len);
 
     if (ibeacon_len)
@@ -152,7 +152,7 @@ static eddystone_t *eddystone_data_get(uint8_t *adv_data, uint8_t adv_data_len,
     uint8_t *eddystone_len)
 {
     uint8_t len;
-    uint8_t *data = esp_ble_resolve_adv_data(adv_data,
+    uint8_t *data = esp_ble_resolve_adv_data_by_type(adv_data, adv_data_len,
         ESP_BLE_AD_TYPE_SERVICE_DATA, &len);
 
     if (eddystone_len)
@@ -164,7 +164,7 @@ static eddystone_t *eddystone_data_get(uint8_t *adv_data, uint8_t adv_data_len,
 static int eddystone_is_broadcaster(uint8_t *adv_data, size_t adv_data_len)
 {
     uint8_t len;
-    uint8_t *data = esp_ble_resolve_adv_data(adv_data,
+    uint8_t *data = esp_ble_resolve_adv_data_by_type(adv_data, adv_data_len,
         ESP_BLE_AD_TYPE_16SRV_CMPL, &len);
     eddystone_t *eddystone;
 
@@ -362,7 +362,7 @@ static mijia_header_t *mijia_sensor_data_get(uint8_t *adv_data,
     uint8_t adv_data_len, uint8_t *mijia_sensor_len)
 {
     uint8_t len;
-    uint8_t *data = esp_ble_resolve_adv_data(adv_data,
+    uint8_t *data = esp_ble_resolve_adv_data_by_type(adv_data, adv_data_len,
         ESP_BLE_AD_TYPE_SERVICE_DATA, &len);
 
     if (mijia_sensor_len)
@@ -637,7 +637,7 @@ static beewi_smart_door_t *beewi_smart_door_data_get(uint8_t *adv_data,
     uint8_t adv_data_len, uint8_t *beewi_smart_door_len)
 {
     uint8_t len;
-    uint8_t *data = esp_ble_resolve_adv_data(adv_data,
+    uint8_t *data = esp_ble_resolve_adv_data_by_type(adv_data, adv_data_len,
         ESP_BLE_AD_MANUFACTURER_SPECIFIC_TYPE, &len);
 
     if (beewi_smart_door_len)
@@ -650,7 +650,7 @@ static int beewi_smart_door_is_broadcaster(uint8_t *adv_data,
     size_t adv_data_len)
 {
     uint8_t len;
-    uint8_t *data = esp_ble_resolve_adv_data(adv_data,
+    uint8_t *data = esp_ble_resolve_adv_data_by_type(adv_data, adv_data_len,
         ESP_BLE_AD_TYPE_NAME_CMPL, &len);
 
     if (len == 16 && strncmp((char *)data, "BeeWi Smart Door", len))
@@ -672,7 +672,8 @@ static void beewi_smart_door_metadata_get(uint8_t *adv_data,
     beewi_smart_door_t *beewi_smart_door = beewi_smart_door_data_get(adv_data,
         adv_data_len, NULL);
 
-    if (beewi_smart_door->tbd1 == BEEWI_SMART_DOOR_DATA_TBD1)
+    if (beewi_smart_door &&
+        beewi_smart_door->tbd1 == BEEWI_SMART_DOOR_DATA_TBD1)
     {
         sprintf(s,"%hhu",beewi_smart_door->status );
         cb("Status", s, ctx);
@@ -707,7 +708,7 @@ static atc1441_temp_hum_t *atc1441_temp_hum_data_get(uint8_t *adv_data,
     uint8_t adv_data_len, uint8_t *atc1441_temp_hum_len)
 {
     uint8_t len;
-    uint8_t *data = esp_ble_resolve_adv_data(adv_data,
+    uint8_t *data = esp_ble_resolve_adv_data_by_type(adv_data, adv_data_len,
         ESP_BLE_AD_TYPE_SERVICE_DATA, &len);
 
     if (atc1441_temp_hum_len)
@@ -783,7 +784,7 @@ static pvvx_temp_hum_t *pvvx_temp_hum_data_get(uint8_t *adv_data,
     uint8_t adv_data_len, uint8_t *pvvx_temp_hum_len)
 {
     uint8_t len;
-    uint8_t *data = esp_ble_resolve_adv_data(adv_data,
+    uint8_t *data = esp_ble_resolve_adv_data_by_type(adv_data, adv_data_len,
         ESP_BLE_AD_TYPE_SERVICE_DATA, &len);
 
     if (pvvx_temp_hum_len)

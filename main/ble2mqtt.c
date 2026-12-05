@@ -805,9 +805,16 @@ static void _ble_on_broadcaster_discovered(mac_addr_t mac, uint8_t *adv_data,
 {
     event_t *event = malloc(sizeof(*event));
 
+    if (!event)
+        return;
+    if (!(event->ble_broadcaster_discovered.adv_data = malloc(adv_data_len)))
+    {
+        free(event);
+        return;
+    }
+
     event->type = EVENT_TYPE_BLE_BROADCASTER_DISCOVERED;
     memcpy(event->ble_broadcaster_discovered.mac, mac, sizeof(mac_addr_t));
-    event->ble_broadcaster_discovered.adv_data = malloc(adv_data_len);
     memcpy(event->ble_broadcaster_discovered.adv_data, adv_data, adv_data_len);
     event->ble_broadcaster_discovered.adv_data_len = adv_data_len;
     event->ble_broadcaster_discovered.rssi = rssi;
