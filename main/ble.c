@@ -61,6 +61,8 @@ typedef struct ble_operation_t {
 static uint8_t scan_requested = 0;
 static esp_gatt_if_t g_gattc_if = ESP_GATT_IF_NONE;
 static ble_device_t *devices_list = NULL;
+/* Accessed from the BLE stack's task, the timer task and the application's
+ * task, protected by devices_list_semaphore (operations point at devices) */
 static ble_operation_t *operation_queue = NULL;
 static TimerHandle_t purge_device_list_timer = NULL;
 static SemaphoreHandle_t devices_list_semaphore = NULL;
@@ -154,60 +156,92 @@ static void ble_operation_remove_by_mac(ble_operation_t **queue,
     }
 }
 
-static inline void ble_operation_perform(ble_operation_t *operation)
+/* What performing an operation needs, copied while holding the lock. The
+ * esp_ble_*() functions post to the BLE stack's task and block while its queue
+ * is full, so they must not be called with devices_list_semaphore held: the
+ * stack's task takes it in its callbacks, it would stop draining its queue and
+ * neither would ever continue */
+typedef struct {
+    ble_operation_type_t type;
+    mac_addr_t mac;
+    esp_ble_addr_type_t addr_type;
+    uint16_t conn_id;
+    uint16_t handle;
+    size_t len;
+    uint8_t *value;
+} ble_operation_args_t;
+
+static void ble_operation_perform(ble_operation_args_t *op)
 {
-    switch (operation->type)
+    switch (op->type)
     {
     case BLE_OPERATION_TYPE_CONNECT:
         /* Stop scanning while attempting to connect */
         esp_ble_gap_stop_scanning();
-        esp_ble_gattc_open(g_gattc_if, operation->device->mac,
-            operation->device->addr_type, true);
+        esp_ble_gattc_open(g_gattc_if, op->mac, op->addr_type, true);
         break;
     case BLE_OPERATION_TYPE_READ:
-        esp_ble_gattc_read_char(g_gattc_if, operation->device->conn_id,
-            operation->characteristic->handle, ESP_GATT_AUTH_REQ_NONE);
+        esp_ble_gattc_read_char(g_gattc_if, op->conn_id, op->handle,
+            ESP_GATT_AUTH_REQ_NONE);
         break;
     case BLE_OPERATION_TYPE_WRITE:
-        esp_ble_gattc_write_char(g_gattc_if, operation->device->conn_id,
-            operation->characteristic->handle, operation->len, operation->value,
-            ESP_GATT_WRITE_TYPE_RSP, ESP_GATT_AUTH_REQ_NONE);
+        esp_ble_gattc_write_char(g_gattc_if, op->conn_id, op->handle, op->len,
+            op->value, ESP_GATT_WRITE_TYPE_RSP, ESP_GATT_AUTH_REQ_NONE);
         break;
     case BLE_OPERATION_TYPE_WRITE_NR:
-        esp_ble_gattc_write_char(g_gattc_if, operation->device->conn_id,
-            operation->characteristic->handle, operation->len, operation->value,
-            ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
+        esp_ble_gattc_write_char(g_gattc_if, op->conn_id, op->handle, op->len,
+            op->value, ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
         break;
     case BLE_OPERATION_TYPE_WRITE_CHAR:
-        esp_ble_gattc_write_char_descr(g_gattc_if, operation->device->conn_id,
-            operation->characteristic->client_config_handle, operation->len,
-            operation->value,
-            ESP_GATT_WRITE_TYPE_RSP, ESP_GATT_AUTH_REQ_NONE);
+        esp_ble_gattc_write_char_descr(g_gattc_if, op->conn_id, op->handle,
+            op->len, op->value, ESP_GATT_WRITE_TYPE_RSP,
+            ESP_GATT_AUTH_REQ_NONE);
         break;
     }
 }
 
 static void ble_operation_dequeue(ble_operation_t **queue)
 {
-    ble_operation_t *operation = *queue;
+    ble_operation_t *operation;
+    ble_operation_args_t op;
 
-    /* Queue is empty, nothing to do */
-    if (!operation)
-        return;
+    do
+    {
+        xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
 
-    *queue = operation->next;
-    ESP_LOGD(TAG, "Dequeue: type: %d, device: " MAC_FMT ", char: " UUID_FMT ", "
-        "len: %u, val: %p", operation->type, MAC_PARAM(operation->device->mac),
-        UUID_PARAM(operation->characteristic->uuid), operation->len,
-        operation->value);
-    ble_operation_perform(operation);
+        /* Queue is empty, nothing to do */
+        if (!(operation = *queue))
+        {
+            xSemaphoreGiveRecursive(devices_list_semaphore);
+            return;
+        }
 
-    if (operation->type == BLE_OPERATION_TYPE_WRITE_CHAR)
-        ble_operation_dequeue(queue);
+        *queue = operation->next;
+        ESP_LOGD(TAG, "Dequeue: type: %d, device: " MAC_FMT ", char: " UUID_FMT
+            ", len: %u, val: %p", operation->type,
+            MAC_PARAM(operation->device->mac),
+            UUID_PARAM(operation->characteristic->uuid), operation->len,
+            operation->value);
 
-    if (operation->len)
-        free(operation->value);
-    free(operation);
+        /* The device may be removed once the lock is released */
+        op.type = operation->type;
+        memcpy(op.mac, operation->device->mac, sizeof(op.mac));
+        op.addr_type = operation->device->addr_type;
+        op.conn_id = operation->device->conn_id;
+        op.handle = operation->type == BLE_OPERATION_TYPE_WRITE_CHAR ?
+            operation->characteristic->client_config_handle :
+            operation->characteristic->handle;
+        op.len = operation->len;
+        op.value = operation->value;
+        free(operation);
+
+        xSemaphoreGiveRecursive(devices_list_semaphore);
+
+        ble_operation_perform(&op);
+        if (op.len)
+            free(op.value);
+    /* Enabling notifications doesn't wait for a response, perform the next */
+    } while (op.type == BLE_OPERATION_TYPE_WRITE_CHAR);
 }
 
 static void ble_queue_timer_cb(TimerHandle_t xTimer)
@@ -291,7 +325,9 @@ int ble_scan_stop(void)
     if (!scan_requested)
         return 0;
 
+    xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
     ble_operation_remove_by_type(&operation_queue, BLE_OPERATION_TYPE_CONNECT);
+    xSemaphoreGiveRecursive(devices_list_semaphore);
 
     scan_requested = 0;
     return esp_ble_gap_stop_scanning();
@@ -317,44 +353,10 @@ Exit:
     return ret;
 }
 
-static int _ble_disconnect(ble_device_t *dev)
-{
-    /* Remove queued requests for this device */
-    ble_operation_remove_by_mac(&operation_queue, dev->mac);
-    return esp_ble_gattc_close(g_gattc_if, dev->conn_id);
-}
-
 int ble_disconnect(mac_addr_t mac)
 {
     ble_device_t *dev;
-    int ret = -1;
-
-    xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
-
-    if (!(dev = ble_device_find_by_mac(devices_list, mac)))
-        goto Exit;
-
-    ret = _ble_disconnect(dev);
-
-Exit:
-    xSemaphoreGiveRecursive(devices_list_semaphore);
-    return ret;
-}
-
-int ble_disconnect_all(void)
-{
-    xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
-
-    ble_device_foreach(devices_list, _ble_disconnect);
-
-    xSemaphoreGiveRecursive(devices_list_semaphore);
-    return 0;
-}
-
-int ble_services_scan(mac_addr_t mac)
-{
-    ble_device_t *dev;
-    int ret;
+    uint16_t conn_id;
 
     xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
 
@@ -364,10 +366,68 @@ int ble_services_scan(mac_addr_t mac)
         return -1;
     }
 
-    ret = esp_ble_gattc_search_service(g_gattc_if, dev->conn_id, NULL);
+    /* Remove queued requests for this device */
+    ble_operation_remove_by_mac(&operation_queue, dev->mac);
+    conn_id = dev->conn_id;
 
     xSemaphoreGiveRecursive(devices_list_semaphore);
-    return ret;
+
+    /* Not connected, nothing to close */
+    if (conn_id == 0xffff)
+        return 0;
+
+    return esp_ble_gattc_close(g_gattc_if, conn_id);
+}
+
+int ble_disconnect_all(void)
+{
+    ble_device_t *dev;
+    uint16_t conn_ids[CONFIG_BT_ACL_CONNECTIONS];
+    size_t i, count = 0;
+
+    xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
+
+    /* All queued requests are for cached devices */
+    while (operation_queue)
+    {
+        ble_operation_remove_by_mac(&operation_queue,
+            operation_queue->device->mac);
+    }
+
+    /* The list holds every device seen recently, only close the connected ones.
+     * Closing them all floods the BLE stack's queue */
+    for (dev = devices_list; dev && count < CONFIG_BT_ACL_CONNECTIONS;
+        dev = dev->next)
+    {
+        if (dev->conn_id != 0xffff)
+            conn_ids[count++] = dev->conn_id;
+    }
+
+    xSemaphoreGiveRecursive(devices_list_semaphore);
+
+    for (i = 0; i < count; i++)
+        esp_ble_gattc_close(g_gattc_if, conn_ids[i]);
+
+    return 0;
+}
+
+int ble_services_scan(mac_addr_t mac)
+{
+    ble_device_t *dev;
+    uint16_t conn_id;
+
+    xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
+
+    if (!(dev = ble_device_find_by_mac(devices_list, mac)))
+    {
+        xSemaphoreGiveRecursive(devices_list_semaphore);
+        return -1;
+    }
+    conn_id = dev->conn_id;
+
+    xSemaphoreGiveRecursive(devices_list_semaphore);
+
+    return esp_ble_gattc_search_service(g_gattc_if, conn_id, NULL);
 }
 
 static void esp_uuid_to_bt_uuid(esp_bt_uuid_t esp, ble_uuid_t bt)
@@ -551,25 +611,36 @@ Exit:
     return ret;
 }
 
+/* Must be called with devices_list_semaphore held */
+static ble_characteristic_t *ble_characteristic_find(mac_addr_t mac,
+    ble_uuid_t service_uuid, ble_uuid_t characteristic_uuid, uint8_t index,
+    ble_device_t **device)
+{
+    ble_service_t *service;
+
+    if (!(*device = ble_device_find_by_mac(devices_list, mac)))
+        return NULL;
+
+    if (!(service = ble_device_service_find(*device, service_uuid)))
+        return NULL;
+
+    return ble_device_characteristic_find_by_uuid(service, characteristic_uuid,
+        index);
+}
+
 int ble_characteristic_notify_register(mac_addr_t mac, ble_uuid_t service_uuid,
     ble_uuid_t characteristic_uuid, uint8_t index)
 {
     uint16_t enable = htole16(0x1);
     ble_device_t *device;
-    ble_service_t *service;
     ble_characteristic_t *characteristic;
+    uint16_t handle;
     int ret = -1;
 
     xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
 
-    if (!(device = ble_device_find_by_mac(devices_list, mac)))
-        goto Exit;
-
-    if (!(service = ble_device_service_find(device, service_uuid)))
-        goto Exit;
-
-    if (!(characteristic = ble_device_characteristic_find_by_uuid(service,
-        characteristic_uuid, index)))
+    if (!(characteristic = ble_characteristic_find(mac, service_uuid,
+        characteristic_uuid, index, &device)))
     {
         goto Exit;
     }
@@ -582,12 +653,22 @@ int ble_characteristic_notify_register(mac_addr_t mac, ble_uuid_t service_uuid,
 
     if (characteristic->properties & CHAR_PROP_INDICATE)
         enable = htole16(0x2);
+    handle = characteristic->handle;
 
-    if (esp_ble_gattc_register_for_notify(g_gattc_if, device->mac,
-        characteristic->handle))
+    /* Don't call the BLE stack with the lock held (see ble_operation_args_t) */
+    xSemaphoreGiveRecursive(devices_list_semaphore);
+    if (esp_ble_gattc_register_for_notify(g_gattc_if, mac, handle))
     {
         ESP_LOGE(TAG, "Failed registring for notification for char " UUID_FMT,
             UUID_PARAM(characteristic_uuid));
+        return -1;
+    }
+    xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
+
+    /* The device may have disconnected in the meantime */
+    if (!(characteristic = ble_characteristic_find(mac, service_uuid,
+        characteristic_uuid, index, &device)))
+    {
         goto Exit;
     }
 
@@ -604,30 +685,22 @@ int ble_characteristic_notify_unregister(mac_addr_t mac,
     ble_uuid_t service_uuid, ble_uuid_t characteristic_uuid, uint8_t index)
 {
     ble_device_t *device;
-    ble_service_t *service;
     ble_characteristic_t *characteristic;
-    int ret = -1;
+    uint16_t handle;
 
     xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
 
-    if (!(device = ble_device_find_by_mac(devices_list, mac)))
-        goto Exit;
-
-    if (!(service = ble_device_service_find(device, service_uuid)))
-        goto Exit;
-
-    if (!(characteristic = ble_device_characteristic_find_by_uuid(service,
-        characteristic_uuid, index)))
+    if (!(characteristic = ble_characteristic_find(mac, service_uuid,
+        characteristic_uuid, index, &device)))
     {
-        goto Exit;
+        xSemaphoreGiveRecursive(devices_list_semaphore);
+        return -1;
     }
+    handle = characteristic->handle;
 
-    ret = esp_ble_gattc_unregister_for_notify(g_gattc_if, device->mac,
-        characteristic->handle);
-
-Exit:
     xSemaphoreGiveRecursive(devices_list_semaphore);
-    return ret;
+
+    return esp_ble_gattc_unregister_for_notify(g_gattc_if, mac, handle);
 }
 
 /* Management */
@@ -853,11 +926,10 @@ static void esp_gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
         if (on_device_disconnected_cb)
             on_device_disconnected_cb(param->close.remote_bda);
 
-        /* Remove queued requests for this device */
-        ble_operation_remove_by_mac(&operation_queue, param->close.remote_bda);
-
-        /* Remove device from cache */
+        /* Remove queued requests for this device and the device itself from
+         * the cache. Queued operations point at the device */
         xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
+        ble_operation_remove_by_mac(&operation_queue, param->close.remote_bda);
         ble_device_remove_by_mac(&devices_list, param->close.remote_bda);
         xSemaphoreGiveRecursive(devices_list_semaphore);
         break;
