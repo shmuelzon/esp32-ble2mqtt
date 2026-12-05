@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.5)
 
 execute_process(
-    COMMAND git describe --always --tags
+    COMMAND git describe --always --tags --dirty
     OUTPUT_VARIABLE PROJECT_VER
     OUTPUT_STRIP_TRAILING_WHITESPACE)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
