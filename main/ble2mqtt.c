@@ -11,12 +11,15 @@
 #include "wifi.h"
 #include <esp_attr.h>
 #include <esp_err.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_netif.h>
 #include <esp_ota_ops.h>
 #include <esp_rom_sys.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 #include <nvs.h>
 #include <nvs_flash.h>
 #include <mdns.h>
@@ -30,6 +33,8 @@
 #define MAX_TOPIC_LEN 256
 static const char *TAG = "BLE2MQTT";
 
+/* How often uptime and diagnostics are published */
+#define HEARTBEAT_INTERVAL_SEC 30
 /* Reboot if we couldn't (re)connect to the MQTT broker for this long, even
  * though the network seems to be up. Rebooting is a cheap, last resort fix */
 #define MQTT_DOWN_REBOOT_US (30 * 60 * 1000000LL)
@@ -130,34 +135,98 @@ static void boot_crash_check(void)
     ESP_LOGE(TAG, "Failed rolling back");
 }
 
+static const char *reset_reason_str(void)
+{
+    switch (esp_reset_reason())
+    {
+    case ESP_RST_POWERON: return "PowerOn";
+    case ESP_RST_EXT: return "External";
+    case ESP_RST_SW: return "Software";
+    case ESP_RST_PANIC: return "Panic";
+    case ESP_RST_INT_WDT: return "InterruptWatchdog";
+    case ESP_RST_TASK_WDT: return "TaskWatchdog";
+    case ESP_RST_WDT: return "Watchdog";
+    case ESP_RST_DEEPSLEEP: return "DeepSleep";
+    case ESP_RST_BROWNOUT: return "Brownout";
+    case ESP_RST_SDIO: return "SDIO";
+    default: return "Unknown";
+    }
+}
+
 /* Bookkeeping functions */
-static void uptime_publish(void)
+/* The device's current IP address, "" if it has none */
+static void ip_address_get(char *buf, size_t size)
+{
+    esp_netif_t *netif = esp_netif_get_default_netif();
+    esp_netif_ip_info_t ip_info = {};
+
+    if (!netif || esp_netif_get_ip_info(netif, &ip_info) != ESP_OK ||
+        !ip_info.ip.addr)
+    {
+        *buf = '\0';
+        return;
+    }
+
+    snprintf(buf, size, IPSTR, IP2STR(&ip_info.ip));
+}
+
+/* The diagnostics JSON fields (without the enclosing braces) */
+static int diagnostics_fields_get(char *buf, size_t size)
+{
+    wifi_ap_record_t ap = {};
+    wifi_stats_t wifi_stats = {};
+    char ip[16];
+
+    ip_address_get(ip, sizeof(ip));
+
+    if (config_network_type_get() == NETWORK_TYPE_WIFI)
+    {
+        esp_wifi_sta_get_ap_info(&ap);
+        wifi_stats_get(&wifi_stats);
+    }
+
+    return snprintf(buf, size, "\"uptime\":%" PRId64 ",\"ip\":\"%s\","
+        "\"free_heap\":%" PRIu32 ",\"min_free_heap\":%" PRIu32 ","
+        "\"largest_free_block\":%u,\"rssi\":%d,\"channel\":%u,"
+        "\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
+        "\"wifi_disconnects\":%" PRIu32 ",\"wifi_last_reason\":%u,"
+        "\"wifi_dhcp_timeouts\":%" PRIu32 ",\"wifi_driver_restarts\":%" PRIu32
+        ",\"wifi_roams\":%" PRIu32 ",\"mqtt_queued\":%u,"
+        "\"mqtt_dropped\":%" PRIu32 ",\"events_dropped\":%" PRIu32 ","
+        "\"event_queue_min_free\":%u,\"reset_reason\":\"%s\"",
+        esp_timer_get_time() / 1000000, ip, esp_get_free_heap_size(),
+        esp_get_minimum_free_heap_size(),
+        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), ap.rssi, ap.primary,
+        ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4],
+        ap.bssid[5], wifi_stats.disconnects, wifi_stats.last_reason,
+        wifi_stats.dhcp_timeouts, wifi_stats.driver_restarts, wifi_stats.roams,
+        mqtt_queued_publications_get(), mqtt_dropped_publications_get(),
+        events_dropped, (unsigned)event_queue_min_free, reset_reason_str());
+}
+
+static void diagnostics_publish(void)
 {
     char topic[MAX_TOPIC_LEN];
-    char buf[16];
+    char buf[512];
+    int len;
 
-    /* Only publish uptime when connected, we don't want it to be queued */
-    if (!mqtt_is_connected())
+    buf[0] = '{';
+    len = 1 + diagnostics_fields_get(buf + 1, sizeof(buf) - 2);
+    if (len >= sizeof(buf) - 1)
         return;
+    buf[len++] = '}';
 
-    /* Uptime (in seconds) */
-    sprintf(buf, "%" PRId64, esp_timer_get_time() / 1000 / 1000);
-    snprintf(topic, MAX_TOPIC_LEN, "%s/Uptime", device_name_get());
-    mqtt_publish(topic, (uint8_t *)buf, strlen(buf), config_mqtt_qos_get(),
-        config_mqtt_retained_get());
-
-    /* Free memory (in bytes) */
-    sprintf(buf, "%" PRIu32, esp_get_free_heap_size());
-    snprintf(topic, MAX_TOPIC_LEN, "%s/FreeMemory", device_name_get());
-    mqtt_publish(topic, (uint8_t *)buf, strlen(buf), config_mqtt_qos_get(),
-        config_mqtt_retained_get());
+    snprintf(topic, MAX_TOPIC_LEN, "%s/Diagnostics", device_name_get());
+    mqtt_publish(topic, (uint8_t *)buf, len, 0, 0);
 }
 
 static void heartbeat(void)
 {
     int64_t now = esp_timer_get_time();
 
-    uptime_publish();
+    /* Only publish diagnostics when connected, we don't want them queued */
+    if (mqtt_is_connected())
+        diagnostics_publish();
 
     /* Last resort: we may be stuck in a state no other mechanism recovers */
     if (!network_configured || mqtt_is_connected())
@@ -213,7 +282,7 @@ static void self_publish(void)
         }
     }
 
-    uptime_publish();
+    diagnostics_publish();
 }
 
 /* OTA functions */
@@ -904,7 +973,8 @@ static int start_ble2mqtt_task(void)
     }
 
 
-    hb_timer = xTimerCreate("heartbeat", pdMS_TO_TICKS(60 * 1000), pdTRUE,
+    hb_timer = xTimerCreate("heartbeat",
+        pdMS_TO_TICKS(HEARTBEAT_INTERVAL_SEC * 1000), pdTRUE,
         NULL, heartbeat_timer_cb);
     xTimerStart(hb_timer, 0);
 

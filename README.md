@@ -38,8 +38,13 @@ additional topics to help book-keeping:
 * `BLE2MQTT-XXX/Version` - The BLE2MQTT application version currently running
 * `BLE2MQTT-XXX/ConfigVersion` - The BLE2MQTT configuration version currently
   loaded (MD5 hash of configuration file)
-* `BLE2MQTT-XXX/Uptime` - The uptime of the ESP32, in seconds, published every
-  minute
+* `BLE2MQTT-XXX/Diagnostics` - A JSON object published every 30 seconds (not
+  retained) with the uptime (seconds), IP address, free / minimum free heap
+  and largest free block, WiFi RSSI, channel and BSSID, WiFi disconnection,
+  DHCP timeout, driver restart and roaming counters (and the last
+  disconnection reason), queued / dropped MQTT publications, dropped internal
+  events and the last reset reason (why the ESP32 last booted, e.g.
+  `PowerOn`, `Software`, `Panic` or `TaskWatchdog`)
 * `BLE2MQTT-XXX/PreviousBootLog` - The last log lines of the previous boot,
   published after any reset other than a power loss (e.g. after a crash)
 * `BLE2MQTT-XXX/Status` - `Online` when running, `Offline` when powered off
