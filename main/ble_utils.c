@@ -890,7 +890,7 @@ ble_characteristic_t *ble_device_characteristic_add(ble_service_t *service,
 {
     ble_characteristic_t *characteristic, **cur;
 
-    characteristic = malloc(sizeof(*characteristic));
+    characteristic = calloc(1, sizeof(*characteristic));
     characteristic->next = NULL;
     memcpy(characteristic->uuid, uuid, sizeof(ble_uuid_t));
     characteristic->handle = handle;
@@ -934,6 +934,7 @@ ble_characteristic_t *ble_device_characteristic_find_by_handle(
 
 void ble_device_characteristic_free(ble_characteristic_t *characteristic)
 {
+    free(characteristic->value);
     free(characteristic);
 }
 

@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <stdio.h>
 #include <unistd.h>
 
 static const char *TAG = "HTTPD";
@@ -23,10 +24,47 @@ httpd_handle_t server = NULL;
 
 /* Callback functions */
 static httpd_on_ota_completed_cb_t on_ota_completed_cb = NULL;
+static httpd_json_cb_t status_cb = NULL;
+static httpd_json_cb_t ble_devices_cb = NULL;
+static httpd_json_cb_t ble_device_cb = NULL;
 
 void httpd_set_on_ota_completed_cb(httpd_on_ota_completed_cb_t cb)
 {
     on_ota_completed_cb = cb;
+}
+
+void httpd_set_status_cb(httpd_json_cb_t cb)
+{
+    status_cb = cb;
+}
+
+void httpd_set_ble_devices_cb(httpd_json_cb_t cb)
+{
+    ble_devices_cb = cb;
+}
+
+void httpd_set_ble_device_cb(httpd_json_cb_t cb)
+{
+    ble_device_cb = cb;
+}
+
+/* Send a JSON string produced by a content provider, and free it */
+static esp_err_t json_send(httpd_req_t *req, char *json)
+{
+    esp_err_t ret;
+
+    if (!json)
+    {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+            "Not available, try again");
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    ret = httpd_resp_sendstr(req, json);
+    free(json);
+
+    return ret;
 }
 
 static void delayed_restart_timer_cb(TimerHandle_t xTimer)
@@ -49,6 +87,10 @@ static esp_err_t restart_handler(httpd_req_t *req)
 static esp_err_t status_handler(httpd_req_t *req)
 {
     esp_err_t ret;
+
+    if (status_cb)
+        return json_send(req, status_cb(NULL));
+
     char *response_str;
     cJSON *response = cJSON_CreateObject();
 
@@ -90,9 +132,50 @@ static esp_err_t ble_clear_bonding_db_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, "OK");
 }
 
+/* Decode %XX escapes in place (e.g. browsers encode ':' as %3A) */
+static void url_decode(char *s)
+{
+    char *out = s;
+    unsigned int c;
+
+    for (; *s; s++)
+    {
+        if (*s == '%' && s[1] && s[2] && sscanf(s + 1, "%2x", &c) == 1)
+        {
+            *out++ = c;
+            s += 2;
+        }
+        else
+            *out++ = *s;
+    }
+    *out = '\0';
+}
+
+static esp_err_t ble_get_device_handler(httpd_req_t *req)
+{
+    char query[96], mac[64];
+
+    if (!ble_device_cb)
+        return httpd_resp_send_404(req);
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "mac", mac, sizeof(mac)) != ESP_OK)
+    {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+            "Missing mac parameter");
+    }
+    url_decode(mac);
+
+    return json_send(req, ble_device_cb(mac));
+}
+
 static esp_err_t ble_get_devices_handler(httpd_req_t *req)
 {
     esp_err_t ret;
+
+    if (ble_devices_cb)
+        return json_send(req, ble_devices_cb(NULL));
+
     size_t i, number_of_devices;
     char *response_str;
     cJSON *response = cJSON_CreateArray();
@@ -135,8 +218,16 @@ static int register_ble_routes(httpd_handle_t server)
         .user_ctx = NULL,
     };
 
+    httpd_uri_t uri_ble_get_device = {
+        .uri      = "/ble/device",
+        .method   = HTTP_GET,
+        .handler  = ble_get_device_handler,
+        .user_ctx = NULL,
+    };
+
     httpd_register_uri_handler(server, &uri_ble_clear_bonding_db);
     httpd_register_uri_handler(server, &uri_ble_get_devices);
+    httpd_register_uri_handler(server, &uri_ble_get_device);
 
     return 0;
 }
@@ -432,11 +523,39 @@ static int register_fs_routes(httpd_handle_t server)
     return 0;
 }
 
+static const char *content_type_get(const char *path)
+{
+    static const struct {
+        const char *ext;
+        const char *type;
+    } *p, types[] = {
+        { ".css", "text/css" },
+        { ".js", "application/javascript" },
+        { ".json", "application/json" },
+        { ".svg", "image/svg+xml" },
+        { ".png", "image/png" },
+        { ".ico", "image/x-icon" },
+        { NULL, "text/html" },
+    };
+    const char *ext = strrchr(path, '.');
+
+    for (p = types; p->ext; p++)
+    {
+        if (ext && !strcmp(ext, p->ext))
+            break;
+    }
+
+    return p->type;
+}
+
 static esp_err_t static_file_handler(httpd_req_t *req)
 {
     httpd_static_file *static_file = (httpd_static_file *)req->user_ctx;
 
     ESP_LOGD(TAG, "Handling route for %s", static_file->path);
+    /* Browsers ignore stylesheets/scripts served with the wrong type in
+     * standards mode */
+    httpd_resp_set_type(req, content_type_get(static_file->path));
     httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     return httpd_resp_send(req, (const char *)static_file->start,
         static_file->end - static_file->start);

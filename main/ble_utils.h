@@ -27,6 +27,9 @@ typedef struct ble_characteristic_t {
     uint16_t handle;
     uint8_t properties;
     uint16_t client_config_handle;
+    /* Last value received (formatted as published), for the web UI */
+    char *value;
+    uint32_t value_time; /* Uptime, in seconds */
 } ble_characteristic_t;
 
 typedef struct ble_service_t {
@@ -43,7 +46,10 @@ typedef struct ble_device_t {
     uint16_t conn_id;
     ble_service_t *services;
     uint8_t is_authenticating;
-    uint32_t last_seen; /* Last advertisement, uptime in seconds */
+    /* Last advertisement, for the web UI */
+    int8_t rssi;
+    const char *broadcaster; /* Broadcaster type name, if it is one */
+    uint32_t last_seen; /* Uptime, in seconds */
 } ble_device_t;
 
 /* Callback functions */

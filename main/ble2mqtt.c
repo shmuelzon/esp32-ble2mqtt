@@ -28,6 +28,7 @@
 #include <freertos/task.h>
 #include <freertos/timers.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <string.h>
 
 #define MAX_TOPIC_LEN 256
@@ -170,7 +171,8 @@ static void ip_address_get(char *buf, size_t size)
     snprintf(buf, size, IPSTR, IP2STR(&ip_info.ip));
 }
 
-/* The diagnostics JSON fields (without the enclosing braces) */
+/* The diagnostics JSON fields (without the enclosing braces). Only uses thread
+ * safe functions, it's also called from the HTTP server's task */
 static int diagnostics_fields_get(char *buf, size_t size)
 {
     wifi_ap_record_t ap = {};
@@ -218,6 +220,32 @@ static void diagnostics_publish(void)
 
     snprintf(topic, MAX_TOPIC_LEN, "%s/Diagnostics", device_name_get());
     mqtt_publish(topic, (uint8_t *)buf, len, 0, 0);
+}
+
+/* HTTP server's /status, called from its task */
+static char *httpd_status_get(const char *arg)
+{
+    char *buf = malloc(768);
+    int len;
+
+    if (!buf)
+        return NULL;
+
+    len = snprintf(buf, 768, "{\"version\":\"%s\",\"hostname\":\"%s\","
+        "\"network\":\"%s\",\"mqtt_connected\":%s,", BLE2MQTT_VER,
+        device_name_get(),
+        config_network_type_get() == NETWORK_TYPE_ETH ? "eth" : "wifi",
+        mqtt_is_connected() ? "true" : "false");
+    len += diagnostics_fields_get(buf + len, 768 - len - 1);
+    if (len >= 767)
+    {
+        free(buf);
+        return NULL;
+    }
+    buf[len++] = '}';
+    buf[len] = '\0';
+
+    return buf;
 }
 
 static void heartbeat(void)
@@ -682,6 +710,9 @@ static void ble_on_device_characteristic_value(mac_addr_t mac,
     ESP_LOGI(TAG, "Publishing: %s = %s", topic, payload);
     mqtt_publish(topic, (uint8_t *)payload, payload_len, config_mqtt_qos_get(),
         config_mqtt_retained_get());
+    /* For the web UI */
+    ble_characteristic_value_cache(mac, service, characteristic, index,
+        payload);
 }
 
 static uint32_t ble_on_passkey_requested(mac_addr_t mac)
@@ -714,6 +745,7 @@ typedef enum {
     EVENT_TYPE_BLE_MQTT_CONNECTED,
     EVENT_TYPE_BLE_MQTT_GET,
     EVENT_TYPE_BLE_MQTT_SET,
+    EVENT_TYPE_HTTPD_BLE_REQUEST,
 } event_type_t;
 
 typedef struct {
@@ -757,6 +789,11 @@ typedef struct {
             uint8_t *value;
             size_t value_len;
         } ble_device_characteristic_value;
+        struct {
+            uint32_t seq;
+            uint8_t has_mac; /* Device details, otherwise the device list */
+            mac_addr_t mac;
+        } httpd_ble_request;
     };
 } event_t;
 
@@ -821,6 +858,308 @@ static void event_post(event_t *event, event_prio_t prio)
 drop:
     events_dropped++;
     event_free(event);
+}
+
+/* Web UI: the BLE information is collected in the BLE2MQTT task, as the helper
+ * functions involved (names, topics, value formatting) aren't thread safe. The
+ * HTTP server's task posts a request and waits (bounded) for the response */
+#define HTTPD_BLE_RESPONSE_TIMEOUT_MS 5000
+#define JSON_MAX_LEN (16 * 1024)
+/* Values may change between measuring and writing (see json_t) */
+#define JSON_SLACK 256
+
+/* Memory is scarce: the JSON is generated twice, first only to measure its
+ * size (buf == NULL), then into a buffer allocated once. Growing a buffer
+ * instead would temporarily need about twice the memory */
+typedef struct {
+    char *buf;
+    size_t len, size;
+    uint8_t failed;
+} json_t;
+
+typedef struct {
+    uint32_t seq;
+    char *json;
+} httpd_ble_response_t;
+
+static QueueHandle_t httpd_ble_responses;
+static uint32_t httpd_ble_seq;
+
+static void json_append(json_t *j, const char *s, size_t n)
+{
+    if (j->failed)
+        return;
+
+    /* Measuring pass */
+    if (!j->buf)
+    {
+        j->len += n;
+        return;
+    }
+
+    if (j->len + n + 1 > j->size)
+    {
+        j->failed = 1;
+        return;
+    }
+    memcpy(j->buf + j->len, s, n);
+    j->len += n;
+    j->buf[j->len] = '\0';
+}
+
+/* After a measuring pass, allocate the buffer and rewind for the real one */
+static int json_alloc(json_t *j)
+{
+    if (j->failed || j->len + JSON_SLACK > JSON_MAX_LEN)
+        return -1;
+
+    j->size = j->len + JSON_SLACK;
+    if (!(j->buf = malloc(j->size)))
+        return -1;
+    j->len = 0;
+    j->buf[0] = '\0';
+
+    return 0;
+}
+
+static void json_raw(json_t *j, const char *s)
+{
+    json_append(j, s, strlen(s));
+}
+
+static void json_printf(json_t *j, const char *fmt, ...)
+{
+    char buf[128];
+    va_list args;
+    int n;
+
+    va_start(args, fmt);
+    n = vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (n > 0)
+        json_append(j, buf, n < sizeof(buf) ? n : sizeof(buf) - 1);
+}
+
+/* A quoted, escaped JSON string, or null */
+static void json_string(json_t *j, const char *s)
+{
+    char esc[8];
+
+    if (!s)
+    {
+        json_raw(j, "null");
+        return;
+    }
+
+    json_raw(j, "\"");
+    for (; *s; s++)
+    {
+        unsigned char c = *s;
+
+        if (c == '"' || c == '\\')
+        {
+            esc[0] = '\\';
+            esc[1] = c;
+            json_append(j, esc, 2);
+        }
+        else if (c < 0x20)
+        {
+            snprintf(esc, sizeof(esc), "\\u%04x", c);
+            json_raw(j, esc);
+        }
+        else
+            json_append(j, (char *)&c, 1);
+    }
+    json_raw(j, "\"");
+}
+
+static void json_device_list(json_t *j, ble_dev_t *devices, size_t count)
+{
+    size_t i;
+    uint32_t now = esp_timer_get_time() / 1000000;
+    char mac[18];
+
+    json_raw(j, "[");
+    for (i = 0; i < count; i++)
+    {
+        snprintf(mac, sizeof(mac), MAC_FMT, MAC_PARAM(devices[i].mac));
+        json_raw(j, i ? ",{\"mac\":" : "{\"mac\":");
+        json_string(j, mac);
+        json_raw(j, ",\"name\":");
+        json_string(j, *devices[i].name ? devices[i].name : NULL);
+        json_printf(j, ",\"connected\":%s,\"whitelisted\":%s,\"rssi\":%d,"
+            "\"seen\":%" PRIu32 ",\"characteristics\":%u,\"broadcaster\":",
+            devices[i].connected ? "true" : "false",
+            config_ble_should_connect(mac) ? "true" : "false",
+            devices[i].rssi,
+            devices[i].last_seen ? now - devices[i].last_seen : 0,
+            devices[i].characteristics);
+        json_string(j, devices[i].broadcaster);
+        json_raw(j, "}");
+    }
+    json_raw(j, "]");
+}
+
+typedef struct {
+    json_t *j;
+    mac_addr_t mac;
+    ble_uuid_t last_service;
+    uint8_t services;
+    uint32_t now;
+} json_device_ctx_t;
+
+static void json_characteristic(void *arg, ble_uuid_t service_uuid,
+    ble_uuid_t characteristic_uuid, uint8_t index, uint8_t properties,
+    const char *value, uint32_t value_time)
+{
+    json_device_ctx_t *ctx = arg;
+    json_t *j = ctx->j;
+    uint8_t included =
+        config_ble_service_should_include(uuidtoa(service_uuid)) &&
+        config_ble_characteristic_should_include(uuidtoa(characteristic_uuid));
+    uint8_t first_char = 0;
+
+    /* Characteristics are iterated service by service */
+    if (!ctx->services || memcmp(ctx->last_service, service_uuid,
+        sizeof(ble_uuid_t)))
+    {
+        if (ctx->services)
+            json_raw(j, "]},");
+        json_raw(j, "{\"uuid\":");
+        json_string(j, uuidtoa(service_uuid));
+        json_raw(j, ",\"name\":");
+        json_string(j, ble_service_name_get(service_uuid));
+        json_raw(j, ",\"characteristics\":[");
+        memcpy(ctx->last_service, service_uuid, sizeof(ble_uuid_t));
+        ctx->services++;
+        first_char = 1;
+    }
+
+    json_raw(j, first_char ? "{\"uuid\":" : ",{\"uuid\":");
+    json_string(j, uuidtoa(characteristic_uuid));
+    json_raw(j, ",\"name\":");
+    json_string(j, ble_characteristic_name_get(characteristic_uuid));
+    json_printf(j, ",\"index\":%u,\"properties\":%u,\"included\":%s",
+        index, properties, included ? "true" : "false");
+    json_raw(j, ",\"topic\":");
+    json_string(j, included ? ble_topic(ctx->mac, service_uuid,
+        characteristic_uuid, index) : NULL);
+    json_raw(j, ",\"value\":");
+    json_string(j, value);
+    if (value)
+        json_printf(j, ",\"age\":%" PRIu32, ctx->now - value_time);
+    json_raw(j, "}");
+}
+
+static void json_device(json_t *j, mac_addr_t mac)
+{
+    json_device_ctx_t ctx = { .j = j, .now = esp_timer_get_time() / 1000000 };
+    char mac_str[18];
+
+    memcpy(ctx.mac, mac, sizeof(mac_addr_t));
+    snprintf(mac_str, sizeof(mac_str), MAC_FMT, MAC_PARAM(mac));
+    json_raw(j, "{\"mac\":");
+    json_string(j, mac_str);
+    json_raw(j, ",\"services\":[");
+    if (ble_foreach_characteristic_info(mac, json_characteristic, &ctx))
+    {
+        j->failed = 1;
+        return;
+    }
+    if (ctx.services)
+        json_raw(j, "]}");
+    json_raw(j, "]}");
+}
+
+static void httpd_ble_request_handle(uint32_t seq, uint8_t *mac)
+{
+    json_t j = {};
+    httpd_ble_response_t response = { .seq = seq }, stale;
+    ble_dev_t *devices = NULL;
+    size_t count = 0;
+
+    if (!mac)
+        devices = ble_devices_list_get(&count);
+
+    /* Measure, then write */
+    for (int pass = 0; pass < 2; pass++)
+    {
+        if (pass && json_alloc(&j))
+            j.failed = 1;
+        if (j.failed)
+            break;
+        if (mac)
+            json_device(&j, mac);
+        else
+            json_device_list(&j, devices, count);
+    }
+    if (devices)
+        ble_devices_list_free(devices);
+
+    if (j.failed)
+    {
+        free(j.buf);
+        j.buf = NULL;
+    }
+    response.json = j.buf;
+
+    /* A response nobody waited for (timed out) may still be queued */
+    if (xQueueReceive(httpd_ble_responses, &stale, 0) == pdTRUE)
+        free(stale.json);
+    if (xQueueSend(httpd_ble_responses, &response, 0) != pdTRUE)
+        free(response.json);
+}
+
+/* Called from the HTTP server's task (requests are handled one at a time) */
+static char *httpd_ble_request(const char *mac_str)
+{
+    event_t *event;
+    httpd_ble_response_t response;
+    TickType_t deadline = xTaskGetTickCount() +
+        pdMS_TO_TICKS(HTTPD_BLE_RESPONSE_TIMEOUT_MS);
+    uint32_t seq = ++httpd_ble_seq;
+
+    if (!(event = calloc(1, sizeof(*event))))
+        return NULL;
+
+    event->type = EVENT_TYPE_HTTPD_BLE_REQUEST;
+    event->httpd_ble_request.seq = seq;
+    if (mac_str)
+    {
+        if (atomac(mac_str, event->httpd_ble_request.mac))
+        {
+            free(event);
+            return NULL;
+        }
+        event->httpd_ble_request.has_mac = 1;
+    }
+    event_post(event, EVENT_PRIO_NORMAL);
+
+    while (1)
+    {
+        TickType_t now = xTaskGetTickCount();
+
+        if (now >= deadline || xQueueReceive(httpd_ble_responses, &response,
+            deadline - now) != pdTRUE)
+        {
+            ESP_LOGW(TAG, "Timed out waiting for BLE information");
+            return NULL;
+        }
+        if (response.seq == seq)
+            return response.json;
+        /* A late response to an earlier (timed out) request */
+        free(response.json);
+    }
+}
+
+static char *httpd_ble_devices_get(const char *arg)
+{
+    return httpd_ble_request(NULL);
+}
+
+static char *httpd_ble_device_get(const char *mac)
+{
+    return httpd_ble_request(mac);
 }
 
 static void ble2mqtt_handle_event(event_t *event)
@@ -895,6 +1234,11 @@ static void ble2mqtt_handle_event(event_t *event)
     case EVENT_TYPE_BLE_MQTT_SET:
         ble_on_mqtt_set(event->mqtt_message.topic, event->mqtt_message.payload,
             event->mqtt_message.len, event->mqtt_message.ctx);
+        break;
+    case EVENT_TYPE_HTTPD_BLE_REQUEST:
+        httpd_ble_request_handle(event->httpd_ble_request.seq,
+            event->httpd_ble_request.has_mac ? event->httpd_ble_request.mac :
+            NULL);
         break;
     }
 
@@ -1255,6 +1599,10 @@ void app_main()
     /* Init web server */
     ESP_ERROR_CHECK(httpd_initialize());
     httpd_set_on_ota_completed_cb(_ota_on_completed);
+    httpd_ble_responses = xQueueCreate(1, sizeof(httpd_ble_response_t));
+    httpd_set_status_cb(httpd_status_get);
+    httpd_set_ble_devices_cb(httpd_ble_devices_get);
+    httpd_set_ble_device_cb(httpd_ble_device_get);
 
     /* Start BLE2MQTT task */
     ESP_ERROR_CHECK(start_ble2mqtt_task());
