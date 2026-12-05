@@ -25,6 +25,13 @@ static const char *TAG = "WiFi";
 #define WATCHDOG_NO_IP_TIMEOUT_US (60 * 1000000LL) /* Associated, no DHCP */
 #define WATCHDOG_DRIVER_RESTART_US (5 * 60 * 1000000LL)
 #define WATCHDOG_REBOOT_US (30 * 60 * 1000000LL)
+/* Roaming: the station picks an AP when connecting and never reconsiders, so
+ * it can get stuck on a far AP (e.g. after APs restart). If the signal stays
+ * low, look for a better AP, at most every ROAM_CHECK_INTERVAL. The decision
+ * is relative (ROAM_MIN_IMPROVEMENT_DB), so an RSSI offset doesn't matter */
+#define ROAM_RSSI_THRESHOLD -80
+#define ROAM_MIN_IMPROVEMENT_DB 8
+#define ROAM_CHECK_INTERVAL_US (10 * 60 * 1000000LL)
 #define MAX_TX_POWER 78
 
 static wifi_on_connected_cb_t on_connected_cb = NULL;
@@ -33,9 +40,16 @@ static char *wifi_hostname = NULL;
 static esp_netif_t *wifi_netif = NULL;
 static esp_timer_handle_t reconnect_timer = NULL;
 static esp_timer_handle_t watchdog_timer = NULL;
+static esp_timer_handle_t roam_timer = NULL;
 static volatile int should_reconnect = 0;
 static volatile int is_associated = 0, has_ip = 0, driver_restarted = 0;
-static volatile int scanning = 0;
+static volatile int scanning = 0, roam_scanning = 0;
+/* Roaming: the AP we're leaving for, and whether the next connection attempt
+ * is locked to it */
+static uint8_t roam_target_bssid[6];
+static volatile int roam_pending = 0, roam_target_set = 0;
+
+static void sta_bssid_lock(const uint8_t *bssid, uint8_t channel);
 static volatile int64_t associated_since = 0, ip_lost_since = 0;
 static uint32_t consecutive_failures = 0;
 static wifi_stats_t stats;
@@ -203,13 +217,148 @@ static void watchdog_timer_cb(void *arg)
         esp_timer_stop(reconnect_timer);
         esp_wifi_stop();
         is_associated = 0;
-        scanning = 0;
+        scanning = roam_scanning = 0;
+        if (roam_pending || roam_target_set)
+        {
+            roam_pending = roam_target_set = 0;
+            sta_bssid_lock(NULL, 0);
+        }
         consecutive_failures = 0;
         /* WIFI_EVENT_STA_START will kick off a new connection */
         esp_wifi_start();
         /* This doesn't survive a driver stop/start */
         esp_wifi_set_max_tx_power(MAX_TX_POWER);
     }
+}
+
+/* Lock the station's configuration to a specific AP, or release it so the
+ * strongest AP is picked. Only called while disconnected */
+static void sta_bssid_lock(const uint8_t *bssid, uint8_t channel)
+{
+    wifi_config_t config;
+
+    if (esp_wifi_get_config(WIFI_IF_STA, &config) != ESP_OK)
+        return;
+
+    config.sta.bssid_set = bssid != NULL;
+    if (bssid)
+        memcpy(config.sta.bssid, bssid, sizeof(config.sta.bssid));
+    config.sta.channel = channel;
+    esp_wifi_set_config(WIFI_IF_STA, &config);
+}
+
+/* Called on every disconnection. Connecting picks the strongest AP, which is
+ * usually the one we just left (its signal is measured right before
+ * connecting), so a roam connects to the AP chosen by the scan specifically.
+ * Any following disconnection, including failing to connect to it, releases
+ * the lock */
+static void roam_disconnected(void)
+{
+    if (roam_pending)
+    {
+        roam_pending = 0;
+        roam_target_set = 1;
+        /* Don't pin the channel: connecting with it set failed to find the
+         * AP repeatedly (reason 201), while a full scan found it right after */
+        sta_bssid_lock(roam_target_bssid, 0);
+    }
+    else if (roam_target_set)
+    {
+        roam_target_set = 0;
+        /* Still had an IP, we did connect to it and lost it later */
+        if (!has_ip)
+        {
+            ESP_LOGW(TAG, "Failed roaming to " MACSTR ", connecting to the "
+                "strongest AP", MAC2STR(roam_target_bssid));
+        }
+        sta_bssid_lock(NULL, 0);
+    }
+}
+
+/* (Re-)arm the low RSSI event, it only fires once per arming */
+static void roam_arm(void)
+{
+    esp_wifi_set_rssi_threshold(ROAM_RSSI_THRESHOLD);
+}
+
+static void roam_timer_cb(void *arg)
+{
+    if (has_ip)
+        roam_arm();
+}
+
+static void roam_check_start(void)
+{
+    wifi_scan_config_t scan = { .show_hidden = false };
+    wifi_config_t config;
+
+    if (!has_ip || roam_scanning || scanning)
+        return;
+
+    /* Only look for APs of our own SSID */
+    if (esp_wifi_get_config(WIFI_IF_STA, &config) == ESP_OK)
+        scan.ssid = config.sta.ssid;
+
+    ESP_LOGI(TAG, "Signal below %d dBm, looking for a better AP",
+        ROAM_RSSI_THRESHOLD);
+    if (esp_wifi_scan_start(&scan, false) == ESP_OK)
+        roam_scanning = 1;
+    else
+        esp_timer_start_once(roam_timer, ROAM_CHECK_INTERVAL_US);
+}
+
+static void roam_check_done(void)
+{
+    wifi_ap_record_t current, *aps = NULL;
+    uint16_t i, num = 0;
+    int best = -1;
+
+    roam_scanning = 0;
+    /* Whatever we decide, check again later (if the signal is still low) */
+    esp_timer_stop(roam_timer);
+    esp_timer_start_once(roam_timer, ROAM_CHECK_INTERVAL_US);
+
+    if (esp_wifi_scan_get_ap_num(&num) != ESP_OK || !num ||
+        !(aps = calloc(num, sizeof(*aps))))
+    {
+        esp_wifi_clear_ap_list();
+        return;
+    }
+    esp_wifi_scan_get_ap_records(&num, aps);
+
+    if (!has_ip || esp_wifi_sta_get_ap_info(&current) != ESP_OK)
+        goto out;
+
+    for (i = 0; i < num; i++)
+    {
+        if (memcmp(aps[i].bssid, current.bssid, sizeof(current.bssid)) &&
+            (best < 0 || aps[i].rssi > aps[best].rssi))
+        {
+            best = i;
+        }
+    }
+
+    if (best < 0 || aps[best].rssi < current.rssi + ROAM_MIN_IMPROVEMENT_DB)
+    {
+        ESP_LOGI(TAG, "Staying on " MACSTR " (%d dBm), best alternative: "
+            "%d dBm", MAC2STR(current.bssid), current.rssi,
+            best < 0 ? 0 : aps[best].rssi);
+        goto out;
+    }
+
+    ESP_LOGW(TAG, "Roaming from " MACSTR " (%d dBm) to " MACSTR " (%d dBm)",
+        MAC2STR(current.bssid), current.rssi, MAC2STR(aps[best].bssid),
+        aps[best].rssi);
+    stats.roams++;
+    memcpy(roam_target_bssid, aps[best].bssid, sizeof(roam_target_bssid));
+    roam_pending = 1;
+    /* Skip the reconnect back-off, the disconnection event locks the next
+     * connection to the chosen AP */
+    consecutive_failures = 0;
+    esp_wifi_disconnect();
+
+out:
+    free(aps);
 }
 
 static void event_handler(void* arg, esp_event_base_t event_base,
@@ -225,12 +374,20 @@ static void event_handler(void* arg, esp_event_base_t event_base,
                 connect_attempt();
             break;
         case WIFI_EVENT_SCAN_DONE:
+            if (roam_scanning)
+            {
+                roam_check_done();
+                break;
+            }
             if (!scanning)
                 break;
             scanning = 0;
             scan_log();
             if (should_reconnect && !is_associated)
                 esp_wifi_connect();
+            break;
+        case WIFI_EVENT_STA_BSS_RSSI_LOW:
+            roam_check_start();
             break;
         case WIFI_EVENT_STA_CONNECTED:
             {
@@ -252,6 +409,7 @@ static void event_handler(void* arg, esp_event_base_t event_base,
                 is_associated = 0;
                 stats.disconnects++;
                 stats.last_reason = event->reason;
+                roam_disconnected();
                 ip_lost();
                 schedule_reconnect();
                 break;
@@ -278,6 +436,7 @@ static void event_handler(void* arg, esp_event_base_t event_base,
                     ip_lost();
                 }
                 has_ip = 1;
+                roam_arm();
                 if (on_connected_cb)
                     on_connected_cb();
                 break;
@@ -348,6 +507,7 @@ int wifi_connect(const char *ssid, const char *password,
     wifi_config_t wifi_config = {
         .sta = {
             .scan_method = WIFI_ALL_CHANNEL_SCAN,
+            .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
         }
     };
     strncpy((char *)wifi_config.sta.ssid, ssid, 32);
@@ -424,6 +584,10 @@ int wifi_initialize(void)
         .callback = watchdog_timer_cb,
         .name = "wifi_watchdog",
     };
+    esp_timer_create_args_t roam_args = {
+        .callback = roam_timer_cb,
+        .name = "wifi_roam",
+    };
 
     ESP_LOGD(TAG, "Initializing WiFi station");
     ESP_ERROR_CHECK(esp_netif_init());
@@ -438,6 +602,7 @@ int wifi_initialize(void)
 
     ESP_ERROR_CHECK(esp_timer_create(&reconnect_args, &reconnect_timer));
     ESP_ERROR_CHECK(esp_timer_create(&watchdog_args, &watchdog_timer));
+    ESP_ERROR_CHECK(esp_timer_create(&roam_args, &roam_timer));
 
     return 0;
 }
