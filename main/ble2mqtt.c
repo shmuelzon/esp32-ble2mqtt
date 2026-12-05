@@ -119,6 +119,24 @@ static void self_publish(void)
     mqtt_publish(topic, (uint8_t *)payload, strlen(payload),
         config_mqtt_qos_get(), config_mqtt_retained_get());
 
+    /* The previous boot's last log lines, once per boot */
+    static uint8_t prev_log_published = 0;
+    if (!prev_log_published)
+    {
+        size_t len;
+        char *log = log_previous_boot_get(&len);
+
+        prev_log_published = 1;
+        if (log)
+        {
+            snprintf(topic, MAX_TOPIC_LEN, "%s/PreviousBootLog",
+                device_name_get());
+            mqtt_publish(topic, (uint8_t *)log, len, config_mqtt_qos_get(),
+                config_mqtt_retained_get());
+            free(log);
+        }
+    }
+
     uptime_publish();
 }
 
