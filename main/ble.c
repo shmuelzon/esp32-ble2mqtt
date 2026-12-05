@@ -1086,6 +1086,19 @@ static void esp_gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
         ble_operation_dequeue(&operation_queue);
 }
 
+const char *ble_lock_holder_get_from_isr(void)
+{
+    TaskHandle_t holder;
+
+    if (!devices_list_semaphore ||
+        !(holder = xSemaphoreGetMutexHolderFromISR(devices_list_semaphore)))
+    {
+        return NULL;
+    }
+
+    return pcTaskGetName(holder);
+}
+
 static void ble_purge_device_list_timer_cb(TimerHandle_t xTimer)
 {
     ESP_LOGD(TAG, "Purging non-connected devices");

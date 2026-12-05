@@ -11,7 +11,9 @@
 #include "wifi.h"
 #include <esp_err.h>
 #include <esp_log.h>
+#include <esp_rom_sys.h>
 #include <esp_system.h>
+#include <esp_task_wdt.h>
 #include <esp_timer.h>
 #include <nvs.h>
 #include <nvs_flash.h>
@@ -25,6 +27,9 @@
 #define MAX_TOPIC_LEN 256
 static const char *TAG = "BLE2MQTT";
 
+/* Reboot if we couldn't (re)connect to the MQTT broker for this long, even
+ * though the network seems to be up. Rebooting is a cheap, last resort fix */
+#define MQTT_DOWN_REBOOT_US (30 * 60 * 1000000LL)
 /* The event queue is drained by a single task. Producers are the BLE stack,
  * the MQTT client task, the network event loop and timers, none of which may
  * be blocked indefinitely: the MQTT task holds the client's lock while calling
@@ -72,6 +77,9 @@ static const char *device_name_get(void)
 /* Event queue statistics, for diagnostics */
 static uint32_t events_dropped = 0;
 static UBaseType_t event_queue_min_free = EVENT_QUEUE_LEN;
+/* For the last resort reboot if the MQTT broker stays unreachable */
+static int64_t mqtt_down_since = 0;
+static uint8_t network_configured = 0;
 
 /* Bookkeeping functions */
 static void uptime_publish(void)
@@ -94,6 +102,25 @@ static void uptime_publish(void)
     snprintf(topic, MAX_TOPIC_LEN, "%s/FreeMemory", device_name_get());
     mqtt_publish(topic, (uint8_t *)buf, strlen(buf), config_mqtt_qos_get(),
         config_mqtt_retained_get());
+}
+
+static void heartbeat(void)
+{
+    int64_t now = esp_timer_get_time();
+
+    uptime_publish();
+
+    /* Last resort: we may be stuck in a state no other mechanism recovers */
+    if (!network_configured || mqtt_is_connected())
+        mqtt_down_since = 0;
+    else if (!mqtt_down_since)
+        mqtt_down_since = now;
+    else if (now - mqtt_down_since > MQTT_DOWN_REBOOT_US)
+    {
+        ESP_LOGE(TAG, "Not connected to MQTT for %llds, rebooting",
+            (now - mqtt_down_since) / 1000000);
+        esp_restart();
+    }
 }
 
 static void self_publish(void)
@@ -147,7 +174,7 @@ static void ota_on_completed(ota_type_t type, ota_err_t err)
 
     /* All done, restart */
     if (err == OTA_ERR_SUCCESS)
-        abort();
+        esp_restart();
     else
         ble_scan_start();
 }
@@ -213,7 +240,7 @@ static void management_on_restart_mqtt(const char *topic,
     if (len != 4 || strncmp((char *)payload, "true", len))
         return;
 
-    abort();
+    esp_restart();
 }
 
 static void _management_on_restart_mqtt(const char *topic,
@@ -681,7 +708,7 @@ static void ble2mqtt_handle_event(event_t *event)
     switch (event->type)
     {
     case EVENT_TYPE_HEARTBEAT_TIMER:
-        uptime_publish();
+        heartbeat();
         break;
     case EVENT_TYPE_NETWORK_CONNECTED:
         network_on_connected();
@@ -754,16 +781,49 @@ static void ble2mqtt_handle_event(event_t *event)
     event_free(event);
 }
 
+/* What the ble2mqtt task is busy with, reported if the task watchdog fires */
+#define NO_EVENT UINT32_MAX
+static volatile uint32_t current_event = NO_EVENT;
+static volatile int64_t current_event_since = 0;
+
+/* Called from the task watchdog's ISR, right after it printed which tasks are
+ * stuck. Everything printed here ends up in the previous boot's log */
+void esp_task_wdt_isr_user_handler(void)
+{
+    uint32_t event = current_event;
+
+    if (event != NO_EVENT)
+    {
+        esp_rom_printf("ble2mqtt task handling event %u for %ums\n",
+            (unsigned)event,
+            (unsigned)((esp_timer_get_time() - current_event_since) / 1000));
+    }
+    else
+        esp_rom_printf("ble2mqtt task idle\n");
+    esp_rom_printf("Log lock timeouts: %u, free heap: %u, "
+        "BLE lock held by: %s\n", (unsigned)log_lock_timeouts_get(),
+        (unsigned)esp_get_free_heap_size(),
+        ble_lock_holder_get_from_isr() ? : "none");
+}
+
 static void ble2mqtt_task(void *pvParameter)
 {
     event_t *event;
 
+    /* If this task ever gets stuck (e.g. a deadlock), the task watchdog
+     * reboots us rather than leaving a zombie no one can reach */
+    ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
+
     while (1)
     {
-        if (xQueueReceive(event_queue, &event, portMAX_DELAY) != pdTRUE)
+        esp_task_wdt_reset();
+        if (xQueueReceive(event_queue, &event, pdMS_TO_TICKS(1000)) != pdTRUE)
             continue;
 
+        current_event_since = esp_timer_get_time();
+        current_event = event->type;
         ble2mqtt_handle_event(event);
+        current_event = NO_EVENT;
     }
 
     vTaskDelete(NULL);
@@ -1084,6 +1144,7 @@ void app_main()
         return;
     }
 
+    network_configured = 1;
     switch (config_network_type_get())
     {
     case NETWORK_TYPE_ETH:
