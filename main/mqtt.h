@@ -31,6 +31,9 @@ int mqtt_connect(const char *host, uint16_t port, const char *client_id,
 int mqtt_disconnect(void);
 
 uint8_t mqtt_is_connected(void);
+/* Diagnostics */
+size_t mqtt_queued_publications_get(void);
+uint32_t mqtt_dropped_publications_get(void);
 
 int mqtt_initialize(void);
 
