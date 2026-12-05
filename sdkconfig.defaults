@@ -12,3 +12,8 @@ CONFIG_BT_ACL_CONNECTIONS=7
 CONFIG_BTDM_CTRL_BLE_MAX_CONN=9
 # CONFIG_BTDM_BLE_SCAN_DUPL is not set
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+
+# Robustness: reboot (rather than hang as a zombie) if a watched task (e.g. the
+# BLE2MQTT task) or an idle task is starved for a minute
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=60
+CONFIG_ESP_TASK_WDT_PANIC=y

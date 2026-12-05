@@ -78,6 +78,10 @@ int ble_characteristic_notify_unregister(mac_addr_t mac,
 ble_dev_t *ble_devices_list_get(size_t *number_of_devices);
 void ble_devices_list_free(ble_dev_t *devices);
 
+/* Name of the task holding the devices lock, or NULL. For the task watchdog's
+ * ISR */
+const char *ble_lock_holder_get_from_isr(void);
+
 int ble_initialize(void);
 
 #endif

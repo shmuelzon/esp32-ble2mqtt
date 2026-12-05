@@ -4,6 +4,7 @@
 #include "ota.h"
 #include <esp_err.h>
 #include <esp_log.h>
+#include <esp_system.h>
 #include <esp_http_server.h>
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
@@ -30,7 +31,7 @@ void httpd_set_on_ota_completed_cb(httpd_on_ota_completed_cb_t cb)
 
 static void delayed_restart_timer_cb(TimerHandle_t xTimer)
 {
-    abort();
+    esp_restart();
     xTimerDelete(xTimer, 0);
 }
 
