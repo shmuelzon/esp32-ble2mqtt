@@ -1057,8 +1057,10 @@ void app_main()
     /* Start BLE2MQTT task */
     ESP_ERROR_CHECK(start_ble2mqtt_task());
 
-    /* Failed to load configuration or it wasn't set, create access point */
-    if (config_failed || !strcmp(config_network_wifi_ssid_get() ? : "", "MY_SSID"))
+    /* Failed to load configuration or it wasn't set, create access point. An
+     * Ethernet configuration doesn't need (and doesn't initialize) WiFi */
+    if (config_failed || (config_network_type_get() == NETWORK_TYPE_WIFI &&
+        !strcmp(config_network_wifi_ssid_get() ? : "", "MY_SSID")))
     {
         wifi_start_ap(device_name_get(), NULL);
         return;
