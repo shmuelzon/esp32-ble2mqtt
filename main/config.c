@@ -393,6 +393,32 @@ const char *config_mqtt_set_suffix_get(void)
     return config_mqtt_topics_get("set_suffix", "/Set");
 }
 
+static cJSON *config_mqtt_homeassistant_get(const char *param_name)
+{
+    cJSON *mqtt = cJSON_GetObjectItemCaseSensitive(config, "mqtt");
+    cJSON *ha = cJSON_GetObjectItemCaseSensitive(mqtt, "homeassistant");
+
+    return cJSON_GetObjectItemCaseSensitive(ha, param_name);
+}
+
+uint8_t config_mqtt_ha_discovery_get(void)
+{
+    cJSON *discovery = config_mqtt_homeassistant_get("discovery");
+
+    /* Enabled unless explicitly disabled */
+    return !cJSON_IsFalse(discovery);
+}
+
+const char *config_mqtt_ha_prefix_get(void)
+{
+    cJSON *prefix = config_mqtt_homeassistant_get("prefix");
+
+    if (cJSON_IsString(prefix))
+        return prefix->valuestring;
+
+    return "homeassistant";
+}
+
 /* Network Configuration */
 config_network_type_t config_network_type_get(void)
 {

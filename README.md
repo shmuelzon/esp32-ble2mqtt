@@ -198,6 +198,10 @@ The `mqtt` section below includes the following entries:
       "prefix": "",
       "get_suffix": "/Get",
       "set_suffix": "/Set"
+    },
+    "homeassistant": {
+      "discovery": true,
+      "prefix": "homeassistant"
     }
   }
 }
@@ -221,6 +225,11 @@ The `mqtt` section below includes the following entries:
     to issue a read request from the characteristic
   * `set_suffix` - Which suffix should be added to the MQTT value topic in order
     to write a new value to the characteristic
+* `homeassistant` - Home Assistant integration
+  * `discovery` - Whether to publish
+    [MQTT discovery](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery)
+    messages for the BLE2MQTT device itself (see below). Enabled by default
+  * `prefix` - Home Assistant's discovery prefix
 
 The `ble` section of the configuration file includes the following default
 configuration:
@@ -368,6 +377,25 @@ database and restarting the device.
 
 The same information is available as JSON for scripts: `/status`,
 `/ble/devices` and `/ble/device?mac=<MAC address>`.
+
+## Home Assistant
+
+Unless disabled in the configuration, each BLE2MQTT device announces itself to
+Home Assistant using MQTT discovery, so it shows up as a device (with a link to
+its web interface) that has the following entities:
+* Version, configuration version, IP address and the last reset reason
+* A restart button
+* Uptime, free memory, WiFi signal and WiFi disconnections. These change often
+  (and would fill the history), so they're created disabled and can be enabled
+  from the device's page. The uptime is reported in days, which Home Assistant
+  displays as e.g. `2d 3h`
+
+Entities based on the `Diagnostics` topic become unavailable if they aren't
+updated for a few minutes, e.g. if the device hangs. Everything is published
+again when Home Assistant restarts.
+
+The BLE peripherals and broadcasters aren't announced, as their topics depend
+on the user's configuration.
 
 ## Board Compatibility
 The `sdkconfig.defaults` included in this project covers common configurations.

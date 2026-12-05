@@ -3,6 +3,7 @@
 #include "ble.h"
 #include "ble_utils.h"
 #include "eth.h"
+#include "ha_discovery.h"
 #include "httpd.h"
 #include "log.h"
 #include "mqtt.h"
@@ -62,10 +63,22 @@ typedef struct {
     uint8_t index;
 } mqtt_ctx_t;
 
+static uint8_t *device_mac_get(void)
+{
+    switch (config_network_type_get())
+    {
+    case NETWORK_TYPE_ETH:
+        return eth_mac_get();
+    case NETWORK_TYPE_WIFI:
+    default:
+        return wifi_mac_get();
+    }
+}
+
 static const char *device_name_get(void)
 {
     static const char *name = NULL;
-    uint8_t *mac = NULL;
+    uint8_t *mac;
 
     if (name)
         return name;
@@ -73,15 +86,7 @@ static const char *device_name_get(void)
     if ((name = config_network_hostname_get()))
         return name;
 
-    switch (config_network_type_get())
-    {
-    case NETWORK_TYPE_ETH:
-        mac = eth_mac_get();
-        break;
-    case NETWORK_TYPE_WIFI:
-        mac = wifi_mac_get();
-        break;
-    }
+    mac = device_mac_get();
     name = malloc(14);
     sprintf((char *)name, "BLE2MQTT-%02X%02X", mac[4], mac[5]);
 
@@ -391,6 +396,8 @@ static void management_on_restart_mqtt(const char *topic,
 
 static void _management_on_restart_mqtt(const char *topic,
     const uint8_t *payload, size_t len, void *ctx);
+static void _ha_on_status_mqtt(const char *topic, const uint8_t *payload,
+    size_t len, void *ctx);
 
 static void management_subscribe(void)
 {
@@ -400,6 +407,14 @@ static void management_subscribe(void)
     mqtt_subscribe(topic, 0, _management_on_restart_mqtt, NULL, NULL);
     mqtt_subscribe("BLE2MQTT/Restart", 0, _management_on_restart_mqtt, NULL,
         NULL);
+
+    /* Re-publish everything when Home Assistant (re)starts */
+    if (config_mqtt_ha_discovery_get())
+    {
+        snprintf(topic, MAX_TOPIC_LEN, "%s" HA_STATUS_TOPIC_SUFFIX,
+            config_mqtt_ha_prefix_get());
+        mqtt_subscribe(topic, 0, _ha_on_status_mqtt, NULL, NULL);
+    }
 }
 
 static void management_unsubscribe(void)
@@ -409,6 +424,34 @@ static void management_unsubscribe(void)
     snprintf(topic, MAX_TOPIC_LEN, "%s/Restart", device_name_get());
     mqtt_unsubscribe(topic);
     mqtt_unsubscribe("BLE2MQTT/Restart");
+
+    if (config_mqtt_ha_discovery_get())
+    {
+        snprintf(topic, MAX_TOPIC_LEN, "%s" HA_STATUS_TOPIC_SUFFIX,
+            config_mqtt_ha_prefix_get());
+        mqtt_unsubscribe(topic);
+    }
+}
+
+/* Home Assistant functions */
+static void ha_discovery(void)
+{
+    char ip[16];
+
+    ip_address_get(ip, sizeof(ip));
+    ha_discovery_publish(device_name_get(), device_mac_get(), ip,
+        config_network_type_get() == NETWORK_TYPE_WIFI);
+}
+
+static void ha_on_status_mqtt(const char *topic, const uint8_t *payload,
+    size_t len, void *ctx)
+{
+    if (len != 6 || strncmp((char *)payload, "online", len))
+        return;
+
+    ESP_LOGI(TAG, "Home Assistant started, re-publishing");
+    ha_discovery();
+    self_publish();
 }
 
 static void cleanup(void)
@@ -451,6 +494,7 @@ static void mqtt_on_connected(void)
     ESP_LOGI(TAG, "Connected to MQTT, scanning for BLE devices");
     /* We're healthy enough to be updated remotely */
     boot_crash_count = 0;
+    ha_discovery();
     self_publish();
     ota_subscribe();
     management_subscribe();
@@ -746,6 +790,7 @@ typedef enum {
     EVENT_TYPE_BLE_MQTT_GET,
     EVENT_TYPE_BLE_MQTT_SET,
     EVENT_TYPE_HTTPD_BLE_REQUEST,
+    EVENT_TYPE_HA_STATUS_MQTT,
 } event_type_t;
 
 typedef struct {
@@ -808,6 +853,7 @@ static void event_free(event_t *event)
     case EVENT_TYPE_BLE_MQTT_CONNECTED:
     case EVENT_TYPE_BLE_MQTT_GET:
     case EVENT_TYPE_BLE_MQTT_SET:
+    case EVENT_TYPE_HA_STATUS_MQTT:
         free(event->mqtt_message.topic);
         free(event->mqtt_message.payload);
         break;
@@ -1240,6 +1286,11 @@ static void ble2mqtt_handle_event(event_t *event)
             event->httpd_ble_request.has_mac ? event->httpd_ble_request.mac :
             NULL);
         break;
+    case EVENT_TYPE_HA_STATUS_MQTT:
+        ha_on_status_mqtt(event->mqtt_message.topic,
+            event->mqtt_message.payload, event->mqtt_message.len,
+            event->mqtt_message.ctx);
+        break;
     }
 
     event_free(event);
@@ -1385,6 +1436,12 @@ static void _management_on_restart_mqtt(const char *topic,
 {
     _mqtt_on_message(EVENT_TYPE_MANAGEMENT_RESTART_MQTT, topic, payload, len,
         ctx);
+}
+
+static void _ha_on_status_mqtt(const char *topic, const uint8_t *payload,
+    size_t len, void *ctx)
+{
+    _mqtt_on_message(EVENT_TYPE_HA_STATUS_MQTT, topic, payload, len, ctx);
 }
 
 static void _mqtt_on_connected(void)
