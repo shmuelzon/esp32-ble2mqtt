@@ -799,13 +799,14 @@ void ble_device_remove_by_conn_id(ble_device_t **list, uint16_t conn_id)
     ble_device_free(tmp);
 }
 
-void ble_device_remove_disconnected(ble_device_t **list)
+void ble_device_remove_stale(ble_device_t **list, uint32_t now,
+    uint32_t max_age)
 {
     ble_device_t *tmp, **cur = list;
 
     while (*cur)
     {
-        if ((*cur)->conn_id == 0xffff)
+        if ((*cur)->conn_id == 0xffff && now - (*cur)->last_seen > max_age)
         {
             tmp = *cur;
             *cur = (*cur)->next;

@@ -8,6 +8,7 @@
 #include <esp_gatt_common_api.h>
 #include <esp_err.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/timers.h>
 #include <freertos/semphr.h>
@@ -821,6 +822,7 @@ static void gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
             /* Update name, if none was available */
             if (!device->name && name)
                 ble_device_update_name(device, name);
+            device->last_seen = esp_timer_get_time() / 1000000;
 
             xSemaphoreGiveRecursive(devices_list_semaphore);
             break;
@@ -828,8 +830,9 @@ static void gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 
         /* Cache device information */
         name = ble_device_name_get(param->scan_rst.ble_adv);
-        ble_device_add(&devices_list, name, param->scan_rst.bda,
+        device = ble_device_add(&devices_list, name, param->scan_rst.bda,
             param->scan_rst.ble_addr_type, 0xffff);
+        device->last_seen = esp_timer_get_time() / 1000000;
 
         xSemaphoreGiveRecursive(devices_list_semaphore);
 
@@ -1101,9 +1104,10 @@ const char *ble_lock_holder_get_from_isr(void)
 
 static void ble_purge_device_list_timer_cb(TimerHandle_t xTimer)
 {
-    ESP_LOGD(TAG, "Purging non-connected devices");
+    ESP_LOGD(TAG, "Purging stale non-connected devices");
     xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
-    ble_device_remove_disconnected(&devices_list);
+    ble_device_remove_stale(&devices_list, esp_timer_get_time() / 1000000,
+        CONFIG_BLE2MQTT_DEVICE_PURGE_AGE);
     xSemaphoreGiveRecursive(devices_list_semaphore);
 }
 
@@ -1130,8 +1134,8 @@ int ble_initialize(void)
         sizeof(iocap));
 
     if (!(purge_device_list_timer = xTimerCreate("purge_device_list_timer",
-        pdMS_TO_TICKS(60 * 60 * 1000), pdTRUE, NULL,
-        ble_purge_device_list_timer_cb)))
+        pdMS_TO_TICKS(CONFIG_BLE2MQTT_DEVICE_PURGE_INTERVAL * 1000), pdTRUE,
+        NULL, ble_purge_device_list_timer_cb)))
     {
         return -1;
     }

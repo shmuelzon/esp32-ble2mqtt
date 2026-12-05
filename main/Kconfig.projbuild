@@ -3,4 +3,22 @@ menu "BLE2MQTT"
         int
         default 1 if !FREERTOS_UNICORE
         default 0
+
+    config BLE2MQTT_DEVICE_PURGE_INTERVAL
+        int "BLE device cache purge interval (seconds)"
+        range 1 86400
+        default 60
+        help
+            How often to look for stale devices in the cache of discovered,
+            non-connected BLE devices.
+
+    config BLE2MQTT_DEVICE_PURGE_AGE
+        int "BLE device cache entry maximum age (seconds)"
+        range 1 86400
+        default 300
+        help
+            Non-connected BLE devices that haven't advertised for longer than
+            this are removed from the cache on the next purge. Devices that
+            rotate their random address (phones, watches) otherwise fill the
+            cache and use up memory.
 endmenu
