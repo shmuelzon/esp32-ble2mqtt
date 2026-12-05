@@ -29,7 +29,7 @@ jobs:
       - name: ESP-IDF Build
         uses: espressif/esp-idf-ci-action@v1.1.0
         with:
-          esp_idf_version: v5.2.1
+          esp_idf_version: v5.5.6
           command: |
             idf.py set-target ${{ matrix.esp-variant }}
             idf.py image
