@@ -25,6 +25,17 @@
 #define MAX_TOPIC_LEN 256
 static const char *TAG = "BLE2MQTT";
 
+/* The event queue is drained by a single task. Producers are the BLE stack,
+ * the MQTT client task, the network event loop and timers, none of which may
+ * be blocked indefinitely: the MQTT task holds the client's lock while calling
+ * us, so blocking it on a full queue while our task waits for that same lock
+ * (e.g. when publishing) is a deadlock. And a blocked event loop never handles
+ * WiFi reconnections. So never wait forever, and keep scan results (which can
+ * come in bursts) from taking the last free slots */
+#define EVENT_QUEUE_LEN 32
+#define EVENT_QUEUE_LOW_PRIO_MIN_FREE 16
+#define EVENT_POST_TIMEOUT_MS 5000
+
 typedef struct {
     mac_addr_t mac;
     ble_uuid_t service;
@@ -57,6 +68,10 @@ static const char *device_name_get(void)
 
     return name;
 }
+
+/* Event queue statistics, for diagnostics */
+static uint32_t events_dropped = 0;
+static UBaseType_t event_queue_min_free = EVENT_QUEUE_LEN;
 
 /* Bookkeeping functions */
 static void uptime_publish(void)
@@ -582,6 +597,67 @@ typedef struct {
 
 static QueueHandle_t event_queue;
 
+static void event_free(event_t *event)
+{
+    switch (event->type)
+    {
+    case EVENT_TYPE_OTA_MQTT:
+    case EVENT_TYPE_MANAGEMENT_RESTART_MQTT:
+    case EVENT_TYPE_BLE_MQTT_CONNECTED:
+    case EVENT_TYPE_BLE_MQTT_GET:
+    case EVENT_TYPE_BLE_MQTT_SET:
+        free(event->mqtt_message.topic);
+        free(event->mqtt_message.payload);
+        break;
+    case EVENT_TYPE_BLE_BROADCASTER_DISCOVERED:
+        free(event->ble_broadcaster_discovered.adv_data);
+        break;
+    case EVENT_TYPE_BLE_DEVICE_CHARACTERISTIC_VALUE:
+        free(event->ble_device_characteristic_value.value);
+        break;
+    default:
+        break;
+    }
+
+    free(event);
+}
+
+typedef enum {
+    EVENT_PRIO_LOW, /* May be dropped if the queue is getting full */
+    EVENT_PRIO_NORMAL,
+} event_prio_t;
+
+/* Queue an event for the BLE2MQTT task, never blocking indefinitely (see
+ * EVENT_QUEUE_LEN). Takes ownership of the event */
+static void event_post(event_t *event, event_prio_t prio)
+{
+    UBaseType_t free_slots;
+
+    if (!event)
+        return;
+
+    free_slots = uxQueueSpacesAvailable(event_queue);
+    if (free_slots < event_queue_min_free)
+        event_queue_min_free = free_slots;
+
+    if (prio == EVENT_PRIO_LOW && free_slots < EVENT_QUEUE_LOW_PRIO_MIN_FREE)
+        goto drop;
+
+    if (xQueueSend(event_queue, &event, prio == EVENT_PRIO_LOW ? 0 :
+        pdMS_TO_TICKS(EVENT_POST_TIMEOUT_MS)) == pdTRUE)
+    {
+        return;
+    }
+
+    /* Don't log low priority drops, there may be a lot of them */
+    if (prio != EVENT_PRIO_LOW)
+        ESP_LOGE(TAG, "Event queue is full, dropping event %d", event->type);
+
+drop:
+    events_dropped++;
+    event_free(event);
+}
+
 static void ble2mqtt_handle_event(event_t *event)
 {
     switch (event->type)
@@ -598,8 +674,6 @@ static void ble2mqtt_handle_event(event_t *event)
     case EVENT_TYPE_OTA_MQTT:
         ota_on_mqtt(event->mqtt_message.topic, event->mqtt_message.payload,
             event->mqtt_message.len, event->mqtt_message.ctx);
-        free(event->mqtt_message.topic);
-        free(event->mqtt_message.payload);
         break;
     case EVENT_TYPE_OTA_COMPLETED:
         ota_on_completed(event->ota_completed.type, event->ota_completed.err);
@@ -608,8 +682,6 @@ static void ble2mqtt_handle_event(event_t *event)
         management_on_restart_mqtt(event->mqtt_message.topic,
             event->mqtt_message.payload, event->mqtt_message.len,
             event->mqtt_message.ctx);
-        free(event->mqtt_message.topic);
-        free(event->mqtt_message.payload);
         break;
     case EVENT_TYPE_MQTT_CONNECTED:
         mqtt_on_connected();
@@ -623,7 +695,6 @@ static void ble2mqtt_handle_event(event_t *event)
             event->ble_broadcaster_discovered.adv_data_len,
             event->ble_broadcaster_discovered.rssi,
             event->ble_broadcaster_discovered.ops);
-        free(event->ble_broadcaster_discovered.adv_data);
         break;
     case EVENT_TYPE_BLE_DEVICE_DISCOVERED:
         ble_on_device_discovered(event->ble_device_discovered.mac,
@@ -647,29 +718,22 @@ static void ble2mqtt_handle_event(event_t *event)
             event->ble_device_characteristic_value.index,
             event->ble_device_characteristic_value.value,
             event->ble_device_characteristic_value.value_len);
-        free(event->ble_device_characteristic_value.value);
         break;
     case EVENT_TYPE_BLE_MQTT_CONNECTED:
         ble_on_mqtt_connected_cb(event->mqtt_message.topic, event->mqtt_message.payload,
             event->mqtt_message.len, event->mqtt_message.ctx);
-        free(event->mqtt_message.topic);
-        free(event->mqtt_message.payload);
         break;
     case EVENT_TYPE_BLE_MQTT_GET:
         ble_on_mqtt_get(event->mqtt_message.topic, event->mqtt_message.payload,
             event->mqtt_message.len, event->mqtt_message.ctx);
-        free(event->mqtt_message.topic);
-        free(event->mqtt_message.payload);
         break;
     case EVENT_TYPE_BLE_MQTT_SET:
         ble_on_mqtt_set(event->mqtt_message.topic, event->mqtt_message.payload,
             event->mqtt_message.len, event->mqtt_message.ctx);
-        free(event->mqtt_message.topic);
-        free(event->mqtt_message.payload);
         break;
     }
 
-    free(event);
+    event_free(event);
 }
 
 static void ble2mqtt_task(void *pvParameter)
@@ -694,14 +758,14 @@ static void heartbeat_timer_cb(TimerHandle_t xTimer)
     event->type = EVENT_TYPE_HEARTBEAT_TIMER;
 
     ESP_LOGD(TAG, "Queuing event HEARTBEAT_TIMER");
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_LOW);
 }
 
 static int start_ble2mqtt_task(void)
 {
     TimerHandle_t hb_timer;
 
-    if (!(event_queue = xQueueCreate(10, sizeof(event_t *))))
+    if (!(event_queue = xQueueCreate(EVENT_QUEUE_LEN, sizeof(event_t *))))
         return -1;
 
     if (xTaskCreatePinnedToCore(ble2mqtt_task, "ble2mqtt_task", 4096, NULL, 5,
@@ -732,7 +796,7 @@ static void _mqtt_on_message(event_type_t type, const char *topic,
 
     ESP_LOGD(TAG, "Queuing event MQTT message %d (%s, %p, %u, %p)", type, topic,
         payload, len, ctx);
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_NORMAL);
 }
 
 static void _network_on_connected(void)
@@ -742,7 +806,7 @@ static void _network_on_connected(void)
     event->type = EVENT_TYPE_NETWORK_CONNECTED;
 
     ESP_LOGD(TAG, "Queuing event NETWORK_CONNECTED");
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_NORMAL);
 }
 
 static void _network_on_disconnected(void)
@@ -752,7 +816,7 @@ static void _network_on_disconnected(void)
     event->type = EVENT_TYPE_NETWORK_DISCONNECTED;
 
     ESP_LOGD(TAG, "Queuing event NETWORK_DISCONNECTED");
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_NORMAL);
 }
 
 static void _ota_on_mqtt(const char *topic, const uint8_t *payload, size_t len,
@@ -770,7 +834,7 @@ static void _ota_on_completed(ota_type_t type, ota_err_t err)
     event->ota_completed.err = err;
 
     ESP_LOGD(TAG, "Queuing event HEARTBEAT_TIMER (%d, %d)", type, err);
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_NORMAL);
 }
 
 static void _management_on_restart_mqtt(const char *topic,
@@ -787,7 +851,7 @@ static void _mqtt_on_connected(void)
     event->type = EVENT_TYPE_MQTT_CONNECTED;
 
     ESP_LOGD(TAG, "Queuing event MQTT_CONNECTED");
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_NORMAL);
 }
 
 static void _mqtt_on_disconnected(void)
@@ -797,7 +861,7 @@ static void _mqtt_on_disconnected(void)
     event->type = EVENT_TYPE_MQTT_DISCONNECTED;
 
     ESP_LOGD(TAG, "Queuing event MQTT_DISCONNECTED");
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_NORMAL);
 }
 
 static void _ble_on_broadcaster_discovered(mac_addr_t mac, uint8_t *adv_data,
@@ -822,12 +886,16 @@ static void _ble_on_broadcaster_discovered(mac_addr_t mac, uint8_t *adv_data,
 
     ESP_LOGD(TAG, "Queuing event BLE_BROADCASTER_DISCOVERED (" MAC_FMT ", "
         "%p, %u, %d)", MAC_PARAM(mac), adv_data, adv_data_len, rssi);
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_LOW);
 }
 
 static void _ble_on_device_discovered(mac_addr_t mac, int rssi)
 {
     event_t *event = malloc(sizeof(*event));
+    char mac_str[18];
+
+    /* Not mactoa(), it's not thread safe and we're in the BLE stack's task */
+    snprintf(mac_str, sizeof(mac_str), MAC_FMT, MAC_PARAM(mac));
 
     event->type = EVENT_TYPE_BLE_DEVICE_DISCOVERED;
     memcpy(event->ble_device_discovered.mac, mac, sizeof(mac_addr_t));
@@ -835,7 +903,8 @@ static void _ble_on_device_discovered(mac_addr_t mac, int rssi)
 
     ESP_LOGD(TAG, "Queuing event BLE_DEVICE_DISCOVERED (" MAC_FMT ", %d)",
         MAC_PARAM(mac), rssi);
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, config_ble_should_connect(mac_str) ? EVENT_PRIO_NORMAL :
+        EVENT_PRIO_LOW);
 }
 
 static void _ble_on_device_connected(mac_addr_t mac)
@@ -847,7 +916,7 @@ static void _ble_on_device_connected(mac_addr_t mac)
 
     ESP_LOGD(TAG, "Queuing event BLE_DEVICE_CONNECTED (" MAC_FMT ")",
         MAC_PARAM(mac));
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_NORMAL);
 }
 
 static void _ble_on_device_disconnected(mac_addr_t mac)
@@ -859,7 +928,7 @@ static void _ble_on_device_disconnected(mac_addr_t mac)
 
     ESP_LOGD(TAG, "Queuing event BLE_DEVICE_DISCONNECTED (" MAC_FMT ")",
         MAC_PARAM(mac));
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_NORMAL);
 }
 
 static void _ble_on_device_services_discovered(mac_addr_t mac)
@@ -871,7 +940,7 @@ static void _ble_on_device_services_discovered(mac_addr_t mac)
 
     ESP_LOGD(TAG, "Queuing event BLE_DEVICE_SERVICES_DISCOVERED (" MAC_FMT ")",
         MAC_PARAM(mac));
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_NORMAL);
 }
 
 static void _ble_on_device_characteristic_value(mac_addr_t mac,
@@ -894,7 +963,7 @@ static void _ble_on_device_characteristic_value(mac_addr_t mac,
     ESP_LOGD(TAG, "Queuing event BLE_DEVICE_CHARACTERISTIC_VALUE (" MAC_FMT ", "
         UUID_FMT ", %p, %u)", MAC_PARAM(mac), UUID_PARAM(characteristic), value,
         value_len);
-    xQueueSend(event_queue, &event, portMAX_DELAY);
+    event_post(event, EVENT_PRIO_NORMAL);
 }
 
 static void _ble_on_mqtt_connected_cb(const char *topic, const uint8_t *payload,
