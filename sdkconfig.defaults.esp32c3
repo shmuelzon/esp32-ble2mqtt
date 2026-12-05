@@ -2,3 +2,6 @@
 # Espressif IoT Development Framework (ESP-IDF) Project Minimal Configuration
 #
 CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
+
+# Assertion failures still abort, just without the (many) message strings
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y

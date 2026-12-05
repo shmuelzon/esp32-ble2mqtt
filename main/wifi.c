@@ -30,7 +30,7 @@ uint8_t *wifi_mac_get(void)
     static uint8_t mac[6] = {};
 
     if (!mac[0])
-        esp_wifi_get_mac(ESP_IF_WIFI_STA, mac);
+        esp_wifi_get_mac(WIFI_IF_STA, mac);
 
     return mac;
 }
@@ -130,7 +130,7 @@ int wifi_start_ap(const char *ssid, const char *password)
 
     wifi_netif = esp_netif_create_default_wifi_ap();
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_AP, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
     return 0;
@@ -151,7 +151,7 @@ int wifi_connect(const char *ssid, const char *password,
         strncpy((char *)wifi_config.sta.password, password, 64);
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     if (eap_method)
     {
         if (ca_cert)
