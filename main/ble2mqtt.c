@@ -9,8 +9,10 @@
 #include "ota.h"
 #include "resolve.h"
 #include "wifi.h"
+#include <esp_attr.h>
 #include <esp_err.h>
 #include <esp_log.h>
+#include <esp_ota_ops.h>
 #include <esp_rom_sys.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
@@ -22,6 +24,7 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 #include <freertos/timers.h>
+#include <inttypes.h>
 #include <string.h>
 
 #define MAX_TOPIC_LEN 256
@@ -40,6 +43,11 @@ static const char *TAG = "BLE2MQTT";
 #define EVENT_QUEUE_LEN 32
 #define EVENT_QUEUE_LOW_PRIO_MIN_FREE 16
 #define EVENT_POST_TIMEOUT_MS 5000
+/* Application level rollback, for devices whose bootloader doesn't support it
+ * (or wasn't built with it): if we crash this many times in a row before ever
+ * connecting to MQTT, boot the other OTA partition */
+#define BOOT_CRASH_ROLLBACK_THRESHOLD 3
+#define BOOT_CRASH_MAGIC 0x43525348 /* "CRSH" */
 
 typedef struct {
     mac_addr_t mac;
@@ -80,6 +88,47 @@ static UBaseType_t event_queue_min_free = EVENT_QUEUE_LEN;
 /* For the last resort reboot if the MQTT broker stays unreachable */
 static int64_t mqtt_down_since = 0;
 static uint8_t network_configured = 0;
+/* Survive software, panic and watchdog resets */
+static RTC_NOINIT_ATTR uint32_t boot_crash_magic, boot_crash_count;
+
+static void boot_crash_check(void)
+{
+    esp_reset_reason_t reason = esp_reset_reason();
+    const esp_partition_t *other;
+    esp_app_desc_t desc;
+
+    /* Only count crashes, not e.g. our own reboots when the network is down */
+    if (boot_crash_magic != BOOT_CRASH_MAGIC ||
+        (reason != ESP_RST_PANIC && reason != ESP_RST_INT_WDT &&
+        reason != ESP_RST_TASK_WDT && reason != ESP_RST_WDT))
+    {
+        boot_crash_magic = BOOT_CRASH_MAGIC;
+        boot_crash_count = 0;
+        return;
+    }
+
+    if (++boot_crash_count < BOOT_CRASH_ROLLBACK_THRESHOLD)
+    {
+        ESP_LOGW(TAG, "Crashed %" PRIu32 " time(s) in a row before connecting",
+            boot_crash_count);
+        return;
+    }
+
+    boot_crash_count = 0;
+    other = esp_ota_get_next_update_partition(NULL);
+    if (!other || esp_ota_get_partition_description(other, &desc) != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Crashing repeatedly but no other app to roll back to");
+        return;
+    }
+
+    ESP_LOGE(TAG, "Crashed %d times in a row before connecting, rolling back "
+        "to %s (%s)", BOOT_CRASH_ROLLBACK_THRESHOLD, desc.version,
+        other->label);
+    if (esp_ota_set_boot_partition(other) == ESP_OK)
+        esp_restart();
+    ESP_LOGE(TAG, "Failed rolling back");
+}
 
 /* Bookkeeping functions */
 static void uptime_publish(void)
@@ -303,6 +352,8 @@ static void network_on_disconnected(void)
 static void mqtt_on_connected(void)
 {
     ESP_LOGI(TAG, "Connected to MQTT, scanning for BLE devices");
+    /* We're healthy enough to be updated remotely */
+    boot_crash_count = 0;
     self_publish();
     ota_subscribe();
     management_subscribe();
@@ -1065,6 +1116,9 @@ static void _ble_on_mqtt_set(const char *topic, const uint8_t *payload,
 void app_main()
 {
     int config_failed;
+
+    /* Roll back to the previous firmware if this one keeps crashing */
+    boot_crash_check();
 
     /* Initialize NVS */
     esp_err_t ret = nvs_flash_init();
