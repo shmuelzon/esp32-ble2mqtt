@@ -723,14 +723,18 @@ static void gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
         if (param->scan_rst.search_evt != ESP_GAP_SEARCH_INQ_RES_EVT)
             break;
 
-        /* Check if this device is a broadcaster */
+        /* Check if this device is a broadcaster. The buffer holds the
+         * advertisement followed by the scan response, the parsers look at
+         * both, so whoever copies it must copy both */
+        size_t adv_len = param->scan_rst.adv_data_len +
+            param->scan_rst.scan_rsp_len;
         broadcaster_ops_t *broadcaster_ops = broadcaster_ops_get(
-            param->scan_rst.ble_adv, param->scan_rst.adv_data_len);
+            param->scan_rst.ble_adv, adv_len);
         if (broadcaster_ops && on_broadcaster_discovered_cb)
         {
             on_broadcaster_discovered_cb(param->scan_rst.bda,
-                param->scan_rst.ble_adv, param->scan_rst.adv_data_len,
-                param->scan_rst.rssi, broadcaster_ops);
+                param->scan_rst.ble_adv, adv_len, param->scan_rst.rssi,
+                broadcaster_ops);
         }
 
         xSemaphoreTakeRecursive(devices_list_semaphore, portMAX_DELAY);
