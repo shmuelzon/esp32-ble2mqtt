@@ -40,6 +40,8 @@ uint8_t config_mqtt_retained_get(void);
 const char *config_mqtt_prefix_get(void);
 const char *config_mqtt_get_suffix_get(void);
 const char *config_mqtt_set_suffix_get(void);
+uint8_t config_mqtt_ha_discovery_get(void);
+const char *config_mqtt_ha_prefix_get(void);
 
 /* Network Configuration */
 config_network_type_t config_network_type_get(void);
