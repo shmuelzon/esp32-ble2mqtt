@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 static const char *TAG = "HTTPD";
+#define UPLOAD_RECV_ATTEMPTS 6
 
 /* Internal state */
 httpd_handle_t server = NULL;
@@ -241,6 +242,23 @@ static void ota_delayed_reset_timer_cb(TimerHandle_t xTimer)
     xTimerDelete(xTimer, 0);
 }
 
+/* Receive the next part of an uploaded file. Short stalls are fine, but don't
+ * wait forever for a client that disappeared without closing the connection:
+ * all requests are handled by a single task, so none would be served anymore */
+static int upload_recv(httpd_req_t *req, char *buf, size_t len)
+{
+    int i, ret = HTTPD_SOCK_ERR_TIMEOUT;
+
+    /* Each attempt times out after recv_wait_timeout (5) seconds */
+    for (i = 0; i < UPLOAD_RECV_ATTEMPTS && ret == HTTPD_SOCK_ERR_TIMEOUT; i++)
+        ret = httpd_req_recv(req, buf, len);
+
+    if (ret == HTTPD_SOCK_ERR_TIMEOUT)
+        ESP_LOGE(TAG, "Upload stalled, giving up");
+
+    return ret;
+}
+
 static esp_err_t ota_handler(httpd_req_t *req)
 {
     ota_type_t ota_type = (ota_type_t)req->user_ctx;
@@ -258,12 +276,8 @@ static esp_err_t ota_handler(httpd_req_t *req)
     }
     while (req->content_len - total_received > 0)
     {
-        if ((ret = httpd_req_recv(req, buf, 2048)) <= 0)
-        {
-            if (ret == HTTPD_SOCK_ERR_TIMEOUT)
-                continue;
+        if ((ret = upload_recv(req, buf, 2048)) <= 0)
             break;
-        }
         total_received += ret;
         if ((ret = ota_write((uint8_t *)buf, ret)))
         {
@@ -456,12 +470,8 @@ static esp_err_t fs_post_handler(httpd_req_t *req)
 
     while (req->content_len - total_received > 0)
     {
-        if ((ret = httpd_req_recv(req, buffer, 2048)) <= 0)
-        {
-            if (ret == HTTPD_SOCK_ERR_TIMEOUT)
-                continue;
+        if ((ret = upload_recv(req, buffer, 2048)) <= 0)
             break;
-        }
         total_received += ret;
         if ((ret = write(fd, buffer, ret)) < 0)
         {
