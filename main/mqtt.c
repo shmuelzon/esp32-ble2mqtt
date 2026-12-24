@@ -206,8 +206,10 @@ static void mqtt_publications_publish(mqtt_publications_t *list)
     {
         ESP_LOGI(TAG, "Publishing from queue: %s = %.*s", list->topic,
             list->len, list->payload);
+        /* With a length of 0 the client uses strlen(), unless it's NULL */
         esp_mqtt_client_publish(mqtt_handle, list->topic,
-            (char *)list->payload, list->len, list->qos, list->retained);
+            list->len ? (char *)list->payload : NULL, list->len, list->qos,
+            list->retained);
     }
 
     mqtt_publications_free(&reversed);
